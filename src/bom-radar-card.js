@@ -2287,18 +2287,22 @@ class BomRadarCard extends HTMLElement {
     try {
       await this._refreshData({ throwOnError: true });
     } catch (err) {
-      if (this._config.layer === layerKey) {
-        this._config.layer = hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
-          ? this._committedRadarLayerKey
-          : previousLayer;
-        this._renderTopOverlays();
-        this._syncLayerSwitcherState();
-        this._syncRadarCoverageLayer();
-        this._buildTimeline();
-        this._updateTimeLabel();
-      }
+      if (this._config.layer === layerKey) this._rollBackLayerSelection(previousLayer);
       console.warn(`BOM Radar Card: Failed to switch to layer "${layerKey}"`, err);
     }
+  }
+
+  // After a failed switch the selection returns to the product on screen, or
+  // to `fallbackLayer` when nothing has displayed yet.
+  _rollBackLayerSelection(fallbackLayer) {
+    this._config.layer = hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
+      ? this._committedRadarLayerKey
+      : fallbackLayer;
+    this._renderTopOverlays();
+    this._syncLayerSwitcherState();
+    this._syncRadarCoverageLayer();
+    this._buildTimeline();
+    this._updateTimeLabel();
   }
 
   async _loadRadarData(
@@ -2592,22 +2596,30 @@ class BomRadarCard extends HTMLElement {
     const refreshToken = this._initToken;
     const radarLoadToken = ++this._radarLoadToken;
     const refreshLayer = this._config.layer;
+    const isCurrent = () => (
+      this._isCurrentInit(refreshToken) &&
+      this._radarLoadToken === radarLoadToken &&
+      this._map &&
+      this._config.layer === refreshLayer
+    );
 
     // The committed frames keep playing while the replacement is prepared.
     try {
       await this._loadRadarData(this._L, refreshToken, radarLoadToken);
     } catch (err) {
       if (throwOnError) throw err;
-      console.warn('BOM Radar Card: Refresh failed', err);
+      // A timed refresh during a product switch loads the new selection and
+      // supersedes the switch's own load, so it settles the switch: a target
+      // that cannot load returns the selection to the product on screen.
+      const committedLayer = this._committedRadarLayerKey;
+      if (isCurrent() && hasOwnKey(BOM_LAYERS, committedLayer) && committedLayer !== refreshLayer) {
+        this._rollBackLayerSelection(committedLayer);
+        console.warn(`BOM Radar Card: Failed to switch to layer "${refreshLayer}"`, err);
+      } else {
+        console.warn('BOM Radar Card: Refresh failed', err);
+      }
     } finally {
-      if (
-        this._playing &&
-        this._isCurrentInit(refreshToken) &&
-        this._radarLoadToken === radarLoadToken &&
-        this._map &&
-        this._timestamps.length &&
-        this._config.layer === refreshLayer
-      ) {
+      if (this._playing && isCurrent() && this._timestamps.length) {
         this._startAnimation();
       }
     }
