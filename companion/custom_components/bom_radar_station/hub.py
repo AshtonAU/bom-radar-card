@@ -140,6 +140,10 @@ class StationHub:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # A refresh cancelled before it started never reports its attempt;
+        # answer any card still waiting for a first fetch now.
+        for state in self._active.values():
+            state.attempted.set()
         self._scheduler = None
         self._active.clear()
         self._tasks.clear()
@@ -268,7 +272,9 @@ class StationHub:
             for state in pending:
                 state.refresh = task
         running = {state.refresh for state in states if state.refresh}
-        return asyncio.gather(*running) if running else None
+        # Callers may ignore this; returning exceptions means a cancelled
+        # refresh is never logged as an unretrieved error.
+        return asyncio.gather(*running, return_exceptions=True) if running else None
 
     def _record(self, state: _Active, result: Any, done: datetime) -> None:
         product_id = state.product.product_id

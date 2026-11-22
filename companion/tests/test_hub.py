@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import ftplib
+import gc
 import unittest
 from datetime import UTC, datetime, timedelta
 
@@ -247,6 +248,23 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(hub.frame("IDR043", "202611210534"))
         with self.assertRaises(hub_module.HubBusy):
             await hub.manifest("IDR043")
+
+    async def test_stopping_releases_a_card_waiting_for_its_first_fetch(self) -> None:
+        # Unloading the integration cancels a first fetch, even one that has
+        # not started yet; the card's request is answered straight away.
+        for started in (False, True):
+            hub = self.make_hub(first_fetch_wait=5)
+            self.bom.gate = asyncio.Event()
+            waiting = asyncio.create_task(hub.manifest("IDR043"))
+            await asyncio.sleep(0)
+            if started:
+                await asyncio.sleep(0)
+            await hub.stop()
+            with self.subTest(started=started), self.assertNoLogs("asyncio", level="ERROR"):
+                manifest = await asyncio.wait_for(waiting, 0.5)
+                self.assertEqual(manifest["frames"], [])
+                gc.collect()
+                await asyncio.sleep(0)
 
     async def test_scheduler_polls_due_products_without_card_requests(self) -> None:
         hub = self.make_hub()
