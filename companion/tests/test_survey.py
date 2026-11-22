@@ -40,5 +40,24 @@ class SurveySampleTests(unittest.TestCase):
                 survey.check_sample(kind, png()[:-40])
 
 
+class SurveyCatalogueTests(unittest.TestCase):
+    def test_only_products_the_integration_can_serve_enter_the_catalogue(self) -> None:
+        def entry(**overrides: object) -> dict:
+            base = {"radar_id": "4", "radius_km": 128, "site": "Newcastle", "in_site_list": True,
+                    "has_coordinates": True, "layers": ["background", "topography", "range", "locations"]}
+            base.update(overrides)
+            base["complete_metadata"] = survey.has_complete_metadata(base)
+            return base
+
+        report = {"listed": "2026-11-22T00:43:46Z", "products": {
+            "IDR043": entry(),
+            # A coordinates file the integration refuses (unreadable, or naming another range).
+            "IDR042": entry(radius_km=256, map_error="coordinates title '04 Newcastle (128 km)' does not describe IDR042"),
+            "IDR044": entry(radius_km=64, layers=["background"]),
+            "IDR041": entry(radius_km=512, has_coordinates=False),
+        }}
+        self.assertEqual(list(survey.catalogue_from(report)["products"]), ["IDR043"])
+
+
 if __name__ == "__main__":
     unittest.main()

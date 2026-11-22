@@ -66,6 +66,12 @@ def check_sample(kind: str, data: bytes) -> tuple[int, int]:
     return station.validate_png(data, min_size=station.MIN_OVERLAY_SIZE)
 
 
+def has_complete_metadata(entry: dict) -> bool:
+    """A usable coordinates file and all four overlays, as the integration needs."""
+    return (entry["has_coordinates"] and "map_error" not in entry
+            and len(entry["layers"]) == len(station.STATIC_LAYERS))
+
+
 def _iso(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -90,7 +96,7 @@ def survey(sample_dir: Path | None) -> dict:
         frames: dict[str, list[str]] = {}
         for name in frame_names:
             match = FRAME_NAME.match(name.rsplit("/", 1)[-1])
-            if match:
+            if match and station.parse_frame_name(name.rsplit("/", 1)[-1], match.group(1)):
                 frames.setdefault(match.group(1), []).append(match.group(2))
 
         candidates = set()
@@ -121,17 +127,19 @@ def survey(sample_dir: Path | None) -> dict:
                 "newest_age_min": round((listed_at - newest).total_seconds() / 60, 1) if newest else None,
             }
             entry["publishing"] = bool(newest and listed_at - newest <= PUBLISHING_WINDOW)
-            entry["complete_metadata"] = entry["has_coordinates"] and len(layers) == len(station.STATIC_LAYERS)
             if entry["has_coordinates"]:
                 ftp.cwd(station.COORDINATES_DIR)
+                product = station.StationProduct(product_id, entry["site"] or "", radar_id, entry["radius_km"])
                 try:
+                    # Parsed as the integration does: the title must name this radar and range.
                     coordinates = station.parse_coordinates(
-                        retrieve(ftp, f"{product_id}.map", station.MAX_COORDINATES_BYTES).decode("ascii"))
+                        retrieve(ftp, f"{product_id}.map", station.MAX_COORDINATES_BYTES).decode("ascii"), product)
                     entry["map_title"] = coordinates["title"]
                     entry["projection"] = coordinates["projection"]
                     entry["center"] = coordinates["center"]
                 except (ValueError, UnicodeDecodeError, ftplib.Error) as err:
                     entry["map_error"] = str(err)
+            entry["complete_metadata"] = has_complete_metadata(entry)
             products[product_id] = entry
 
         if sample_dir is not None:
@@ -193,7 +201,7 @@ def catalogue_from(report: dict) -> dict:
     products = {
         product_id: {"radar_id": entry["radar_id"], "radius_km": entry["radius_km"], "name": entry["site"]}
         for product_id, entry in report["products"].items()
-        if entry["in_site_list"] and entry["complete_metadata"]
+        if entry["in_site_list"] and entry["complete_metadata"] and "map_error" not in entry
     }
     surveyed = datetime.fromisoformat(report["listed"].replace("Z", "+00:00"))
     return {"schema": 1, "surveyed": _iso(surveyed), "products": products}
