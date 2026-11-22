@@ -540,6 +540,25 @@ class FetchAndCacheTests(unittest.TestCase):
         self.assertEqual(newest, {"IDR043": "202611210504", "IDR1063": "202611210440"})
         self.assertEqual(ftp.patterns, ["IDR*.T.2026112104*", "IDR*.T.2026112105*"])
 
+    def test_publishing_check_ignores_impossible_and_future_frame_names(self) -> None:
+        now = datetime(2026, 11, 21, 5, 6, tzinfo=UTC)
+        files = {
+            f"{station.RADAR_DIR}/IDR043.T.202611210504.png": png(),
+            f"{station.RADAR_DIR}/IDR043.T.202611210559.png": png(),  # 53 minutes ahead
+            f"{station.RADAR_DIR}/IDR042.T.202611210599.png": png(),  # minute 99
+            # BOM's clock a few minutes ahead of this host's is still a frame.
+            f"{station.RADAR_DIR}/IDR713.T.202611210510.png": png(),
+        }
+        newest = station.fetch_publishing(now, connect=GlobFtp(files))
+        self.assertEqual(newest, {"IDR043": "202611210504", "IDR713": "202611210510"})
+
+    def test_frames_named_too_far_in_the_future_are_not_listed(self) -> None:
+        now = datetime.now(UTC).replace(second=0, microsecond=0)
+        stamps = [station.frame_id(now - timedelta(minutes=5)), station.frame_id(now + timedelta(minutes=3)),
+                  station.frame_id(now + timedelta(hours=2))]
+        result = station.fetch_update(PRODUCT, set(), False, connect=FakeFtp(bom_files(stamps)))
+        self.assertEqual(result.available, stamps[:2])
+
     def test_empty_listing_is_not_an_error(self) -> None:
         files = {key: value for key, value in bom_files(["202611210534"]).items() if "IDR043.T." not in key}
         self.assertEqual(station.fetch_update(PRODUCT, set(), False, connect=FakeFtp(files)).available, [])

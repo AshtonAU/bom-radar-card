@@ -51,6 +51,9 @@ MAX_RETRY_POLL = timedelta(minutes=10)
 # The live catalogue counts a product as publishing when its newest frame is
 # at most this old.
 PUBLISHING_WINDOW = timedelta(minutes=30)
+# Frame names carry BOM's issue time. This allows for a Home Assistant clock
+# running behind BOM's; a name further in the future is not a real frame.
+CLOCK_SKEW_ALLOWANCE = timedelta(minutes=10)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # BOM radar image guide: the last digit of a standard product ID is its range.
@@ -363,9 +366,10 @@ def _nlst(ftp: ftplib.FTP, pattern: str) -> list[str]:
 
 def _list_frames(ftp: ftplib.FTP, product: StationProduct) -> list[tuple[str, str]]:
     frames: dict[str, str] = {}
+    latest = datetime.now(UTC) + CLOCK_SKEW_ALLOWANCE
     for name in _nlst(ftp, f"{product.product_id}.T.*"):
         issued = parse_frame_name(name, product.product_id)
-        if issued is not None:
+        if issued is not None and issued <= latest:
             frames[frame_id(issued)] = name
     return sorted(frames.items())[-MAX_FRAMES:]
 
@@ -470,6 +474,7 @@ def fetch_publishing(
     """
     since = now - PUBLISHING_WINDOW
     hours = sorted({since.strftime("%Y%m%d%H"), now.strftime("%Y%m%d%H")})
+    window = (frame_id(since), frame_id(now + CLOCK_SKEW_ALLOWANCE))
     newest: dict[str, str] = {}
     with connect(FTP_HOST, timeout=FTP_TIMEOUT_SECONDS) as ftp:
         ftp.login()
@@ -479,8 +484,12 @@ def fetch_publishing(
                 match = FRAME_FILE.match(name)
                 if not match or not STANDARD_PRODUCT_ID.match(match.group(1)):
                     continue
-                if match.group(2) >= frame_id(since) and match.group(2) > newest.get(match.group(1), ""):
-                    newest[match.group(1)] = match.group(2)
+                # A name with an impossible or future time is not a frame.
+                if parse_frame_name(name, match.group(1)) is None:
+                    continue
+                identifier = match.group(2)
+                if window[0] <= identifier <= window[1] and identifier > newest.get(match.group(1), ""):
+                    newest[match.group(1)] = identifier
     return newest
 
 
