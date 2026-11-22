@@ -26,6 +26,7 @@ import {
   FRAME_PENDING,
   FRAME_READY,
   createFrameCommitWaiter,
+  createShiftedTileBounds,
   findNearestReadyFrame,
   findNextPlayableFrame,
   formatDataAge,
@@ -1054,6 +1055,10 @@ const FRAME_STATE_EVENTS = 'tileloadstart tileload tileerror tileunload tileabor
 
 function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}, onFrameStateChange = null) {
   const BomTileLayer = L.TileLayer.extend({
+    ...createShiftedTileBounds(L, (z) => {
+      const offset = getTileOffset(tileMatrixSet, z);
+      return offset ? { x: offset.xShiftPx, y: offset.yShiftPx } : null;
+    }),
     getTileUrl: function(coords) {
       return getBomTileUrlForCoords(layerId, tileMatrixSet, coords, time);
     },
@@ -2570,7 +2575,13 @@ class BomRadarCard extends HTMLElement {
       const result = await this._prepareRadarFrames(
         this._L, layerConfig, this._timestamps, this._currentFrame, layerKey, isCurrent, 'rebuild',
       );
-      if (result.status === 'ready') this._commitRadarFrames(result.batch, result.index);
+      if (result.status === 'ready') {
+        // Playback or a frame selection may have moved on while the rebuilt
+        // frames loaded. They share the committed timestamps, so keep the
+        // displayed frame, or the nearest one the rebuild can already show.
+        const nearest = findNearestReadyFrame(result.batch.layers.map(getLayerFrameState), this._currentFrame);
+        this._commitRadarFrames(result.batch, nearest >= 0 ? nearest : result.index);
+      }
     } catch (error) {
       console.warn('BOM Radar Card: Failed to rebuild radar frames after zoom', error);
     }

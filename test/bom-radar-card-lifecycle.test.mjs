@@ -23,6 +23,8 @@ async function buildLifecycleBundle() {
         return `
           const leaflet = globalThis.__leafletTestDouble;
           export const TileLayer = leaflet.TileLayer;
+          export const point = (...args) => leaflet.point(...args);
+          export const bounds = (...args) => leaflet.bounds(...args);
           export const DomUtil = leaflet.DomUtil;
           export const DomEvent = leaflet.DomEvent;
           export const map = (...args) => leaflet.map(...args);
@@ -652,6 +654,8 @@ function createLeafletDouble(document, renderControlContainers = false) {
   // real Leaflet.
   const TILE_SIZE = 256;
   const KEEP_BUFFER = 2;
+  const fakePoint = (x, y) => ({ x, y, subtract: (other) => fakePoint(x - other.x, y - other.y) });
+  const fakeBounds = (min, max) => ({ min, max });
 
   class FakeTileLayer {
     constructor(url = '', options = {}) {
@@ -663,12 +667,16 @@ function createLeafletDouble(document, renderControlContainers = false) {
       this._fakeRange = null;
     }
 
+    // The view lies inside the simulated tile range with half a tile to spare
+    // on every side, so the card's shift of under half a tile for BOM's grid
+    // offset maps it back onto exactly that range.
     _getTiledPixelBounds() {
       const range = this._fakeRange;
-      return {
-        min: { x: range.min.x * TILE_SIZE, y: range.min.y * TILE_SIZE },
-        max: { x: (range.max.x + 1) * TILE_SIZE, y: (range.max.y + 1) * TILE_SIZE },
-      };
+      const inset = TILE_SIZE / 2;
+      return fakeBounds(
+        fakePoint(range.min.x * TILE_SIZE + inset, range.min.y * TILE_SIZE + inset),
+        fakePoint((range.max.x + 1) * TILE_SIZE - inset, (range.max.y + 1) * TILE_SIZE - inset),
+      );
     }
 
     _pxBoundsToTileRange(bounds) {
@@ -792,7 +800,10 @@ function createLeafletDouble(document, renderControlContainers = false) {
       if (state.tileLayerThrows) throw new Error('tile layer failed');
       return new FakeTileLayer(url, options);
     },
+    point: fakePoint,
+    bounds: fakeBounds,
     TileLayer: {
+      prototype: FakeTileLayer.prototype,
       extend(prototype) {
         class ExtendedTileLayer extends FakeTileLayer {}
         Object.assign(ExtendedTileLayer.prototype, prototype);
@@ -4105,5 +4116,63 @@ test('a visible card whose view has no tiles yet waits rather than committing bl
   assert.equal(card._radarLayers.length, 0);
   harness.scheduler.runNextTimeout(20_000);
   await flushUntil(() => radarStatus(card)?.dataset.state === 'unavailable');
+  setConnected(card, false);
+});
+
+test('weather layers tile the view shifted by the BOM grid offset of their product and zoom', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig());
+  const layer = card._radarLayers[card._currentFrame];
+  const plain = Object.getPrototypeOf(Object.getPrototypeOf(layer))._getTiledPixelBounds.call(layer);
+  const shifted = layer._getTiledPixelBounds();
+  // GoogleMapsCompatible_BoM at z7: tiles sit 0.63 px right of and 34.84 px
+  // above their Leaflet grid slots.
+  assert.ok(Math.abs((plain.min.x - shifted.min.x) - 0.6276) < 1e-3);
+  assert.ok(Math.abs((plain.min.y - shifted.min.y) + 34.8402) < 1e-3);
+  assert.equal(plain.max.y - shifted.max.y, plain.min.y - shifted.min.y);
+  setConnected(card, false);
+});
+
+test('a zoom rebuild keeps the frame playback or a selection reached while it loaded', async () => {
+  let hold = false;
+  const held = [];
+  const harness = createHarness({
+    tileResponder: () => (hold ? new Promise((resolve) => held.push(resolve)) : true),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  const zoomPastNative = async (zoom) => {
+    hold = true;
+    card._map.fire('zoomstart');
+    card._map.options.zoom = zoom;
+    const rebuild = Promise.all(card._map.events.zoomend.map((listener) => listener()));
+    await flushUntil(() => held.length > 0, 'the rebuild requested no tiles');
+    return async () => {
+      hold = false;
+      held.splice(0).forEach((resolve) => resolve(true));
+      await rebuild;
+    };
+  };
+
+  // Playing: the visible frames keep animating while the rebuild loads.
+  const startLayers = card._radarLayers;
+  let finishRebuild = await zoomPastNative(9);
+  runAnimationStep(harness);
+  runAnimationStep(harness);
+  const reached = card._currentFrame;
+  const reachedLabel = timeLabel(card);
+  assert.notEqual(reached, card._timestamps.length - 1, 'playback moved on during the rebuild');
+  await finishRebuild();
+  assert.notEqual(card._radarLayers, startLayers, 'the rebuilt frames were committed');
+  assert.equal(card._currentFrame, reached, 'playback does not jump back to where the rebuild started');
+  assert.equal(timeLabel(card), reachedLabel);
+  assert.deepEqual(card._radarLayers.map((layer) => layer.opacity > 0), card._radarLayers.map((_, index) => index === reached));
+
+  // Paused: a frame chosen while the rebuild loads stays chosen.
+  finishRebuild = await zoomPastNative(7);
+  timeline(card).children[2].click();
+  assert.equal(card._playing, false);
+  await finishRebuild();
+  assert.equal(card._currentFrame, 2, 'the selected frame survives the rebuild');
+  assert.equal(card._radarLayers[2].opacity, 0.7);
   setConnected(card, false);
 });

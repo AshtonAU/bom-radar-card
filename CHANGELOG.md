@@ -14,6 +14,9 @@
   dotted, and a displayed frame that fails after a pan gives way to the nearest
   complete one. Genuinely dry (transparent) tiles still count as valid imagery.
   Only tiles in view count, not tiles Leaflet keeps just outside it after a pan.
+- Fill the strip, up to half a tile wide, that could stay empty along one edge
+  of the map at some zoom levels. BOM's tile grid is offset from the map's, and
+  tiles are now chosen, and checked for readiness, by where they are drawn.
 - Frames that are still loading appear dimmed on the timeline and cannot be
   selected with the mouse or keyboard; they become selectable once ready.
 - Show **Not updated · N min old** when a refresh cannot load new imagery, and
