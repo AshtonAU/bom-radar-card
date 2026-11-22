@@ -155,6 +155,11 @@ test('manifests are validated, de-duplicated and sorted by issued time', () => {
   assert.throws(() => parseStationManifest({ schema: 1, product: 'IDR043', radius_km: 256, frames: [] }, product));
   assert.equal(parseStationManifest({ schema: 1, product: 'IDR043', radar_id: '4', radius_km: 128, status: 'loading' }, product).status, 'loading');
   assert.equal(parseStationManifest({ schema: 1, product: 'IDR043', status: 'weird' }, product).status, 'unavailable');
+  // The overlay version goes into image URLs, so only a plain hex value is used.
+  assert.equal(manifest.layersVersion, null, 'an older integration sends no overlay version');
+  const versioned = (value) => parseStationManifest({ schema: 1, product: 'IDR043', layers_version: value }, product).layersVersion;
+  assert.equal(versioned('0f3a9c'), '0f3a9c');
+  for (const bad of ['../x', 'ABC', '', 7, 'a'.repeat(65)]) assert.equal(versioned(bad), null, String(bad));
 });
 
 test('station imagery is fresh only when ok, complete and within fifteen minutes', () => {

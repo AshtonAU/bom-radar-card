@@ -2729,15 +2729,25 @@ class BomRadarCard extends HTMLElement {
     return this._refreshData();
   }
 
-  _ensureStationScene(product) {
+  _disposeStationScene() {
+    const scene = this._stationScene;
+    if (!scene) return;
+    [...scene.loaders, ...(scene.pending?.loaders ?? [])].forEach((loader) => loader.dispose());
+    scene.pending = null;
+    scene.root.remove();
+    this._stationScene = null;
+  }
+
+  // Resolves once the scene shows the product's overlays at `version`, the
+  // integration's identifier for their content. An older integration sends
+  // none, and its overlays load once.
+  _ensureStationScene(product, version = null) {
     const content = this.shadowRoot.querySelector('.card-content');
     if (!content) return Promise.reject(new Error('Card is not rendered'));
-    if (this._stationScene && this._stationScene.productId !== product.id) {
-      this._stationScene.loaders.forEach((loader) => loader.dispose());
-      this._stationScene.root.remove();
-      this._stationScene = null;
+    if (this._stationScene && (this._stationScene.productId !== product.id || !content.contains(this._stationScene.root))) {
+      this._disposeStationScene();
     }
-    if (!this._stationScene || !content.contains(this._stationScene.root)) {
+    if (!this._stationScene) {
       const root = document.createElement('div');
       root.className = 'station-scene';
       root.hidden = true;
@@ -2749,48 +2759,70 @@ class BomRadarCard extends HTMLElement {
       box.className = 'station-box';
       viewport.appendChild(box);
       root.appendChild(viewport);
-      const statics = {};
-      const addStatic = (name) => {
-        const image = document.createElement('img');
-        image.className = `station-layer station-${name}`;
-        image.alt = '';
-        box.appendChild(image);
-        statics[name] = image;
-      };
-      STATION_IMAGE_LAYERS_BELOW.forEach(addStatic);
       const frames = document.createElement('div');
       frames.className = 'station-frames';
+      // Empty overlay images hold BOM's layer order until the first set loads.
+      const images = this._createStationOverlayImages();
+      STATION_IMAGE_LAYERS_BELOW.forEach((name) => box.appendChild(images[name]));
       box.appendChild(frames);
-      STATION_IMAGE_LAYERS_ABOVE.forEach(addStatic);
+      STATION_IMAGE_LAYERS_ABOVE.forEach((name) => box.appendChild(images[name]));
       content.appendChild(root);
-      this._stationScene = { productId: product.id, root, frames, statics, loaders: [], ready: null };
+      this._stationScene = {
+        productId: product.id, root, box, frames, images, loaders: [], shown: false, version: null, pending: null,
+      };
     }
     const scene = this._stationScene;
-    if (!scene.ready) {
-      scene.loaders.forEach((loader) => loader.dispose());
-      scene.loaders = Object.entries(scene.statics).map(([name, image]) => {
-        const loader = loadStationImage(
-          this._hass, getStationApiPath(product, `layers/${name}.png`), image, product.size, STATION_MIN_OVERLAY_SIZE,
-        );
-        // Draw a slightly short overlay unscaled from the top-left, as BOM does.
-        loader.ready.then(({ width, height }) => {
-          image.style.width = `${(width / product.size) * 100}%`;
-          image.style.height = `${(height / product.size) * 100}%`;
-        }, () => {});
-        return loader;
-      });
-      // Each request has its own deadline; this also bounds decoding. A
-      // stage that fails or times out is started afresh by the next attempt.
-      const ready = withStationDeadline(
-        Promise.all(scene.loaders.map((loader) => loader.ready)),
-        STATION_IMAGE_TIMEOUT_MS, `${product.id} station overlays`,
+    if (scene.shown && scene.version === version) return Promise.resolve();
+    if (scene.pending?.version === version) return scene.pending.ready;
+
+    // Load the set into new images and swap it in only once every overlay
+    // has decoded, so a changed or failed set never leaves a gap on screen.
+    const query = version ? `?v=${encodeURIComponent(version)}` : '';
+    const images = this._createStationOverlayImages();
+    const loaders = Object.entries(images).map(([name, image]) => {
+      const loader = loadStationImage(
+        this._hass, getStationApiPath(product, `layers/${name}.png${query}`), image, product.size, STATION_MIN_OVERLAY_SIZE,
       );
-      scene.ready = ready.catch((error) => {
-        if (scene.ready === ready || this._stationScene === scene) scene.ready = null;
-        throw error;
+      // Draw a slightly short overlay unscaled from the top-left, as BOM does.
+      loader.ready.then(({ width, height }) => {
+        image.style.width = `${(width / product.size) * 100}%`;
+        image.style.height = `${(height / product.size) * 100}%`;
+      }, () => {});
+      return loader;
+    });
+    const pending = { version, loaders, ready: null };
+    scene.pending = pending;
+    // Each request has its own deadline; this also bounds decoding. A stage
+    // that fails or times out is started afresh by the next attempt.
+    pending.ready = withStationDeadline(
+      Promise.all(loaders.map((loader) => loader.ready)),
+      STATION_IMAGE_TIMEOUT_MS, `${product.id} station overlays`,
+    ).then(() => {
+      if (scene.pending !== pending) throw new Error('Station overlays were superseded');
+      Object.entries(images).forEach(([name, image]) => {
+        scene.box.insertBefore(image, scene.images[name]);
+        scene.images[name].remove();
       });
-    }
-    return scene.ready;
+      scene.loaders.forEach((loader) => loader.dispose());
+      Object.assign(scene, { images, loaders, shown: true, version, pending: null });
+    }).catch((error) => {
+      loaders.forEach((loader) => loader.dispose());
+      if (scene.pending !== pending) throw error;
+      scene.pending = null;
+      // Overlays already on screen stay until a changed set loads.
+      if (!scene.shown) throw error;
+      console.warn(`BOM Radar Card: ${product.id} updated station overlays failed to load`, error);
+    });
+    return pending.ready;
+  }
+
+  _createStationOverlayImages() {
+    return Object.fromEntries([...STATION_IMAGE_LAYERS_BELOW, ...STATION_IMAGE_LAYERS_ABOVE].map((name) => {
+      const image = document.createElement('img');
+      image.className = `station-layer station-${name}`;
+      image.alt = '';
+      return [name, image];
+    }));
   }
 
   _createStationFrameLayer(product, frame, onFrameStateChange) {
@@ -2917,7 +2949,7 @@ class BomRadarCard extends HTMLElement {
       // The committed frames are still current. A frame that failed to load
       // is requested again instead, and a recovery clears an earlier problem.
       if (this._committedSource === 'station' && timestamps.join() === this._timestamps.join() &&
-        !this._getFrameStates().includes(FRAME_FAILED)) {
+        !this._getFrameStates().includes(FRAME_FAILED) && this._stationScene?.version === manifest.layersVersion) {
         this._stationProblem = null;
         this._radarUpdateFailed = false;
         this._syncRadarStatus();
@@ -2932,7 +2964,7 @@ class BomRadarCard extends HTMLElement {
       }
       const isCurrent = () => current() && this._stationFresh;
       try {
-        await this._ensureStationScene(product);
+        await this._ensureStationScene(product, manifest.layersVersion);
         if (!current()) return false;
         // Wait on the newest frame: station mode needs a fresh frame decoded.
         const result = await this._prepareFrameSet({
@@ -3383,9 +3415,7 @@ class BomRadarCard extends HTMLElement {
     }
     // Release station images (object URLs) along with their elements.
     this._radarLayers.forEach((layer) => layer?.dispose?.());
-    this._stationScene?.loaders.forEach((loader) => loader.dispose());
-    this._stationScene?.root.remove();
-    this._stationScene = null;
+    this._disposeStationScene();
     this._stationFresh = false;
     this._stationProblem = null;
     this._stationRefreshInFlight = null;

@@ -4401,7 +4401,7 @@ function createStationApi() {
       if (gate) await gate;
       if (api.offline || api.missing) return { ok: false, status: api.missing ? 404 : 503 };
       const id = path.match(/frames\/(\d{12})\.png$/)?.[1];
-      const layer = path.match(/layers\/(\w+)\.png$/)?.[1];
+      const layer = path.match(/layers\/(\w+)\.png(?:\?v=\w+)?$/)?.[1];
       const [width, height] = api.overlaySizes[layer] ?? [512, 512];
       return { ok: true, status: 200, blob: async () => ({ width, height, corrupt: Boolean(id && api.corrupt.has(id)) }) };
     },
@@ -4587,6 +4587,54 @@ test('a station frame shown in place of a failed newest frame gives way to the m
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
   setConnected(card, false);
+});
+
+test('changed station overlays replace the shown ones only once the new set has loaded', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  api.manifestOverrides.IDR043 = { layers_version: 'aaaa' };
+  const card = await initializeStationCard(harness, api, stationConfig());
+  const overlayRequests = (version) => api.imageRequests.filter((path) => path.includes('/layers/') && path.endsWith(`?v=${version}`));
+  const shownOverlays = () => stationScene(card).querySelector('.station-box').children
+    .filter((child) => child.className.startsWith('station-layer'));
+  assert.equal(overlayRequests('aaaa').length, 4);
+  const original = shownOverlays();
+
+  // The daily refresh found the same overlays: nothing is downloaded again.
+  await card._refreshStation();
+  assert.equal(api.imageRequests.filter((path) => path.includes('/layers/')).length, 4);
+
+  // BOM changed an overlay. The old set stays on screen while the new one loads.
+  api.manifestOverrides.IDR043 = { layers_version: 'bbbb' };
+  const held = [];
+  api.imageGate = (path) => (path.endsWith('?v=bbbb') ? new Promise((resolve) => held.push(resolve)) : null);
+  const update = card._refreshStation();
+  await flushLong(() => held.length === 4, 'the changed overlays were not requested');
+  await drainMicrotasks();
+  assert.deepEqual(shownOverlays(), original);
+  assert.equal(card._committedSource, 'station');
+  held.forEach((resolve) => resolve());
+  await update;
+  const replaced = shownOverlays();
+  assert.equal(replaced.length, 4);
+  assert.ok(replaced.every((image, index) => image !== original[index] && image.src.startsWith('blob:')));
+  assert.deepEqual(replaced.map((image) => image.className), original.map((image) => image.className), 'BOM layer order is kept');
+  assert.ok(original.every((image) => harness.document.revokedObjectUrls.includes(image.src)), 'the old images are released');
+
+  // A changed set that fails to load leaves the current overlays and the station on screen.
+  api.imageGate = null;
+  api.manifestOverrides.IDR043 = { layers_version: 'cccc' };
+  api.overlaySizes.range = [400, 400];
+  await card._refreshStation();
+  assert.deepEqual(shownOverlays(), replaced);
+  assert.equal(card._committedSource, 'station');
+  assert.equal(radarStatus(card), null);
+  delete api.overlaySizes.range;
+  await card._refreshStation();
+  assert.equal(overlayRequests('cccc').filter((path) => path.includes('/range.png')).length, 2, 'it is tried again');
+  assert.ok(shownOverlays().every((image, index) => image !== replaced[index]));
+  setConnected(card, false);
+  assert.equal(harness.document.objectUrls.size, 0, 'every station image URL is released');
 });
 
 test('a station poll that recovers with unchanged frames clears the failed fallback state', async () => {

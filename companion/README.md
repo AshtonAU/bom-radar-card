@@ -81,7 +81,7 @@ product ID such as `IDR043`.
 | Path | Content |
 | --- | --- |
 | `/api/bom_radar_station/catalogue` | JSON: which catalogue products BOM is publishing now, with each one's newest frame time (checked at most every 10 minutes) |
-| `/api/bom_radar_station/<product>/manifest` | JSON: status (`loading`, `ok`, `stale`, `unavailable`), issued UTC frame times, available overlays, BOM's title, centre and projection. The first request starts fetching the product and waits up to 20 seconds for it |
+| `/api/bom_radar_station/<product>/manifest` | JSON: status (`loading`, `ok`, `stale`, `unavailable`), issued UTC frame times, available overlays and a version that changes when their content does, BOM's title, centre and projection. The first request starts fetching the product and waits up to 20 seconds for it |
 | `/api/bom_radar_station/<product>/frames/<YYYYMMDDHHMM>.png` | One cached frame, immutable |
 | `/api/bom_radar_station/<product>/layers/<background\|topography\|range\|locations>.png` | Cached static overlay |
 

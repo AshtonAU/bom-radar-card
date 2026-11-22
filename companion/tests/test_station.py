@@ -600,6 +600,25 @@ class FetchAndCacheTests(unittest.TestCase):
         self.assertFalse(cache.static_due(now + timedelta(hours=23)))
         self.assertTrue(cache.static_due(now + timedelta(hours=24)))
 
+    def test_manifest_overlay_version_changes_only_when_bom_changes_an_overlay(self) -> None:
+        cache = station.StationCache(PRODUCT)
+        now = datetime(2026, 11, 21, 5, 36, tzinfo=UTC)
+        self.assertIsNone(cache.manifest(now)["layers_version"])
+        layers = {layer: bom_png(frame=False) for layer in station.STATIC_LAYERS}
+        cache.apply(station.FetchResult(available=[], layers=dict(layers)), now)
+        version = cache.manifest(now)["layers_version"]
+        self.assertRegex(version, r"^[0-9a-f]{16}$")
+        # The daily refresh downloads the same overlays: cards keep theirs.
+        later = now + timedelta(hours=24)
+        cache.apply(station.FetchResult(available=[], layers=dict(layers)), later)
+        self.assertEqual(cache.manifest(later)["layers_version"], version)
+        # A failed refresh keeps the cached overlays and their version.
+        cache.apply(station.FetchResult(available=[], static_error="ValueError: truncated"), later)
+        self.assertEqual(cache.manifest(later)["layers_version"], version)
+        cache.apply(station.FetchResult(available=[], layers={**layers, "locations": bom_png(510, 511, 2, frame=False)}),
+                    later)
+        self.assertNotEqual(cache.manifest(later)["layers_version"], version)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ must run in an executor.
 from __future__ import annotations
 
 import ftplib
+import hashlib
 import io
 import json
 import re
@@ -538,6 +539,16 @@ class StationCache:
     def record_failure(self, error: str) -> None:
         self.last_error = error
 
+    def layers_version(self) -> str | None:
+        """Identify the cached overlays' content, so cards reload them only when it changes."""
+        if not self.layers:
+            return None
+        digest = hashlib.sha256()
+        for name in STATIC_LAYERS:
+            data = self.layers.get(name, b"")
+            digest.update(len(data).to_bytes(4, "big") + data)
+        return digest.hexdigest()[:16]
+
     def newest(self) -> datetime | None:
         if not self.frames:
             return None
@@ -569,4 +580,5 @@ class StationCache:
             "error": self.last_error,
             "frames": [{"id": identifier, "time": frame_time(identifier)} for identifier in sorted(self.frames)],
             "layers": [layer for layer in STATIC_LAYERS if layer in self.layers],
+            "layers_version": self.layers_version(),
         }

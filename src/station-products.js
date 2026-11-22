@@ -131,6 +131,9 @@ export function parseStationManifest(value, product) {
     .sort((a, b) => a.id.localeCompare(b.id));
   const layers = Array.isArray(value.layers) ? value.layers : [];
   return {
+    // Identifies the overlays' content; it changes only when BOM's overlays do.
+    layersVersion: typeof value.layers_version === 'string' && /^[0-9a-f]{1,64}$/.test(value.layers_version)
+      ? value.layers_version : null,
     status: ['ok', 'stale', 'unavailable', 'loading'].includes(value.status) ? value.status : 'unavailable',
     frames,
     hasLayers: [...STATION_IMAGE_LAYERS_BELOW, ...STATION_IMAGE_LAYERS_ABOVE].every((layer) => layers.includes(layer)),
