@@ -2914,7 +2914,12 @@ class BomRadarCard extends HTMLElement {
     if (this._stationFresh) {
       const frames = manifest.frames.slice(-this._config.frame_count);
       const timestamps = frames.map((frame) => frame.time);
-      if (this._committedSource === 'station' && timestamps.join() === this._timestamps.join()) {
+      // The committed frames are still current. A frame that failed to load
+      // is requested again instead, and a recovery clears an earlier problem.
+      if (this._committedSource === 'station' && timestamps.join() === this._timestamps.join() &&
+        !this._getFrameStates().includes(FRAME_FAILED)) {
+        this._stationProblem = null;
+        this._radarUpdateFailed = false;
         this._syncRadarStatus();
         return true;
       }

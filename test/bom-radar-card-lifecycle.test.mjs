@@ -4548,6 +4548,70 @@ test('when the station is stale and the mosaic cannot load, the station frame st
   setConnected(card, false);
 });
 
+const failedDots = (card) => timeline(card).children.filter((dot) => dot.className.includes('unavailable')).length;
+
+test('an unchanged station manifest retries frames that failed to load', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  api.corrupt.add(api.frames[3].id);
+  api.corrupt.add(api.frames.at(-1).id);
+  const card = await initializeStationCard(harness, api, stationConfig());
+  assert.equal(card._committedSource, 'station');
+  assert.equal(card._currentFrame, 7, 'the newest frame failed, so the one before it is shown');
+  assert.equal(failedDots(card), 2);
+  assert.equal(radarStatus(card).dataset.state, 'stale');
+
+  // The integration's frames are the same, and now decode.
+  api.corrupt.clear();
+  await card._refreshStation();
+  assert.equal(failedDots(card), 0, 'failed frames are requested again');
+  assert.equal(card._currentFrame, 8);
+  assert.equal(radarStatus(card), null);
+  const requests = (id) => api.imageRequests.filter((path) => path.endsWith(`/frames/${id}.png`)).length;
+  assert.equal(requests(api.frames[3].id), 2);
+  assert.equal(requests(api.frames[2].id), 1, 'frames that loaded are not downloaded again');
+  setConnected(card, false);
+});
+
+test('a station frame shown in place of a failed newest frame gives way to the mosaic once it is too old', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  api.corrupt.add(api.frames.at(-1).id);
+  const card = await initializeStationCard(harness, api, stationConfig());
+  assert.equal(card._currentFrame, 7);
+
+  // The manifest's newest frame is still within 15 minutes, but the frame on
+  // screen, five minutes older, is not.
+  setClockOffset(harness, 8 * 60_000);
+  await card._refreshStation();
+  assert.equal(card._committedSource, 'mosaic');
+  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  setConnected(card, false);
+});
+
+test('a station poll that recovers with unchanged frames clears the failed fallback state', async () => {
+  let offline = false;
+  const harness = createHarness({ tileResponder: () => !offline });
+  const api = createStationApi();
+  const card = await initializeStationCard(harness, api, stationConfig());
+
+  offline = true;
+  api.offline = true;
+  const refresh = card._refreshStation();
+  await failTilesThroughRetry(harness, 18);
+  await refresh;
+  assert.equal(card._committedSource, 'station');
+  assert.equal(radarStatus(card).dataset.state, 'stale');
+
+  offline = false;
+  api.offline = false;
+  await card._refreshStation();
+  assert.equal(card._committedSource, 'station');
+  assert.equal(radarStatus(card), null, 'current station imagery is not labelled as not updated');
+  assert.equal(card._stationProblem, null);
+  setConnected(card, false);
+});
+
 test('a missing companion integration shows the labelled national mosaic and logs once', async () => {
   const harness = createHarness();
   const api = createStationApi();
