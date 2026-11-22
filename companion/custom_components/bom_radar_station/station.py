@@ -12,6 +12,7 @@ import io
 import json
 import re
 import struct
+import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -52,8 +53,6 @@ MAX_RETRY_POLL = timedelta(minutes=10)
 PUBLISHING_WINDOW = timedelta(minutes=30)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-# The complete IEND chunk (length, type, CRC) that ends every intact PNG.
-PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 # BOM radar image guide: the last digit of a standard product ID is its range.
 RANGE_DIGITS = {"1": 512, "2": 256, "3": 128, "4": 64}
 STANDARD_PRODUCT_ID = re.compile(r"^IDR(\d{2,3})([1-4])$")
@@ -105,13 +104,58 @@ def parse_frame_name(name: str, product_id: str) -> datetime | None:
         return None
 
 
-# Pillow's reasons for refusing a damaged image. UnidentifiedImageError (an
-# OSError) covers a file that ends inside or right after its header.
+# Pillow's reasons for refusing a damaged image.
 _PILLOW_ERRORS = (OSError, SyntaxError, EOFError, struct.error, Image.DecompressionBombError)
+# Bit depths the PNG specification allows for each colour type, and the
+# samples per pixel of that colour type.
+_PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_CRITICAL = {b"IHDR", b"PLTE", b"IDAT", b"IEND"}
+# Adam7 passes: first column, first row, column step, row step.
+_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 
 
 def _open_png(data: bytes) -> Image.Image:
     return Image.open(io.BytesIO(data), formats=("PNG",))
+
+
+def _corrupt(reason: str) -> ValueError:
+    return ValueError(f"PNG is truncated or corrupt ({reason})")
+
+
+def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
+    """Split a PNG into (type, body) chunks, checking every CRC through IEND."""
+    chunks = []
+    offset = len(PNG_SIGNATURE)
+    while offset < len(data):
+        if offset + 12 > len(data):
+            raise _corrupt("incomplete chunk")
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 12 + length
+        if end > len(data):
+            raise _corrupt(f"incomplete {kind!r} chunk")
+        body = data[offset + 8:end - 4]
+        if zlib.crc32(kind + body) != struct.unpack_from(">I", data, end - 4)[0]:
+            raise _corrupt(f"checksum mismatch in {kind!r} chunk")
+        chunks.append((kind, body))
+        offset = end
+        if kind == b"IEND":
+            break
+    if not chunks or chunks[-1] != (b"IEND", b"") or offset != len(data):
+        raise _corrupt("it does not end with an empty IEND")
+    return chunks
+
+
+def _scanline_bytes(width: int, height: int, depth: int, colour: int, interlace: int) -> int:
+    """Length of the decompressed image data: each scanline plus its filter byte."""
+    passes = _ADAM7 if interlace else ((0, 0, 1, 1),)
+    total = 0
+    for x0, y0, dx, dy in passes:
+        columns, rows = len(range(x0, width, dx)), len(range(y0, height, dy))
+        if columns and rows:
+            row_bits = columns * _PNG_CHANNELS[colour] * depth
+            total += rows * (1 + (row_bits + 7) // 8)
+    return total
 
 
 def validate_png(data: bytes, size: int = PRODUCT_IMAGE_SIZE, min_size: int | None = None) -> tuple[int, int]:
@@ -119,41 +163,65 @@ def validate_png(data: bytes, size: int = PRODUCT_IMAGE_SIZE, min_size: int | No
 
     Frames must be exactly ``size`` square. Overlays pass ``min_size`` and may
     be up to that many pixels short on either side. The byte size and then the
-    header dimensions are checked before any pixel data is decoded, so decoding
-    never needs more than one product-sized image in memory. Every chunk's CRC
-    is then checked through IEND and the image is decoded in full, so a
-    truncated or corrupted download is rejected here instead of being cached
-    and served to dashboards.
+    header dimensions are checked before any pixel data is decompressed, so
+    validation never needs more than one product-sized image in memory.
+
+    Every chunk's CRC is checked through a final IEND, and unknown critical
+    chunks are refused. The image data must decompress to a complete stream of
+    exactly the size the header describes: Pillow alone accepts a stream that
+    ends early (and, with LOAD_TRUNCATED_IMAGES, a cut-off one), drawing the
+    missing rows blank. Pillow then decodes the image in full, which checks
+    each scanline's filter. A damaged download is rejected here instead of
+    being cached and served to dashboards.
     """
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError(f"image is larger than {MAX_IMAGE_BYTES} bytes")
     if not data.startswith(PNG_SIGNATURE):
         raise ValueError("not a PNG image")
-    # Pillow stops reading at the IEND header, so a download cut off inside
-    # the final chunk is caught here.
-    if not data.endswith(PNG_END):
-        raise ValueError("PNG is truncated or corrupt (it does not end with IEND)")
+    chunks = _png_chunks(data)
+    kinds = [kind for kind, _ in chunks]
+    # Exactly one IHDR, first, so this is the header Pillow decodes with.
+    header = chunks[0][1]
+    if kinds[0] != b"IHDR" or kinds.count(b"IHDR") != 1 or len(header) != 13:
+        raise _corrupt("it does not start with one IHDR")
+    width, height, depth, colour, compression, filtering, interlace = struct.unpack(">IIBBBBB", header)
     low = size if min_size is None else min_size
+    if not (low <= width <= size and low <= height <= size):
+        raise ValueError(f"unexpected image size {width}x{height}")
+    if depth not in _PNG_DEPTHS.get(colour, ()) or compression or filtering or interlace > 1:
+        raise _corrupt("unsupported IHDR values")
+    unknown = sorted({kind for kind in kinds if kind not in _PNG_CRITICAL and not kind[0] & 0x20})
+    if unknown:
+        raise _corrupt(f"unknown critical chunk {unknown[0]!r}")
+    if b"IDAT" not in kinds:
+        raise ValueError("PNG has no image data")
+    first, last = kinds.index(b"IDAT"), len(kinds) - 1 - kinds[::-1].index(b"IDAT")
+    if kinds[first:last + 1].count(b"IDAT") != last - first + 1:
+        raise _corrupt("image data chunks are not consecutive")
+    if colour == 3 and b"PLTE" not in kinds[:first]:
+        raise ValueError("PNG palette image has no palette")
+    expected = _scanline_bytes(width, height, depth, colour, interlace)
+    stream = zlib.decompressobj()
     try:
-        # Opening reads only the chunks before the image data.
+        # Never inflates more than one byte past the expected size.
+        pixels = stream.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"), expected + 1)
+    except zlib.error as err:
+        raise _corrupt(f"image data: {err}") from None
+    if len(pixels) > expected:
+        raise _corrupt("more image data than the header describes")
+    if not stream.eof:
+        raise _corrupt("image data ends early")
+    if len(pixels) < expected:
+        raise _corrupt(f"image data has {len(pixels)} of {expected} bytes")
+    if stream.unused_data:
+        raise _corrupt("data after the end of the image data")
+    try:
         with _open_png(data) as image:
-            width, height = image.size
-            if not (low <= width <= size and low <= height <= size):
-                raise ValueError(f"unexpected image size {width}x{height}")
-            if not image.tile:
-                raise ValueError("PNG has no image data")
-            if image.mode == "P" and image.palette is None:
-                raise ValueError("PNG palette image has no palette")
-            # Reads every remaining chunk through IEND, checking each CRC.
-            # This holds even if another integration sets Pillow's
-            # LOAD_TRUNCATED_IMAGES, so a cut-off download is always refused.
-            image.verify()
-        with _open_png(data) as image:
+            if image.size != (width, height):
+                raise _corrupt(f"decoded size {image.size} differs from the header")
             image.load()
-    except Image.UnidentifiedImageError:
-        raise ValueError("PNG is truncated or corrupt (incomplete header)") from None
     except _PILLOW_ERRORS as err:
-        raise ValueError(f"PNG is truncated or corrupt ({err})") from None
+        raise _corrupt(str(err)) from None
     return width, height
 
 

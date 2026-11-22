@@ -98,8 +98,9 @@ title names another radar or range is rejected.
 
 Images are cached only when they are complete and intact. The download size
 and the header dimensions are checked before any decoding; then every PNG
-chunk's checksum is verified through the final `IEND` chunk and the image is
-decoded in full with Pillow. A frame BOM is still
+chunk's checksum is verified through the final `IEND` chunk, unknown critical
+chunks are refused, the image data must decompress to exactly the size the
+header describes, and the image is decoded in full with Pillow. A frame BOM is still
 uploading is skipped and fetched again at the next poll without holding back
 the product's other frames. A bad overlay never replaces a good cached one; it
 is retried after 1, 2, 4, 8 and then every 10 minutes until BOM serves an

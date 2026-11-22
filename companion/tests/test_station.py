@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import ftplib
+import io
 import struct
 import unittest
 import zlib
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from PIL import ImageFile, PngImagePlugin
+from PIL import Image, ImageFile, PngImagePlugin
 
 from loader import station  # noqa: E402
 
@@ -246,6 +247,58 @@ class ParsingTests(unittest.TestCase):
             for cut in (good.index(b"IDAT") + 30, len(good) - 12, len(good) - 2):
                 with self.subTest(cut=cut), self.assertRaisesRegex(ValueError, "truncated or corrupt"):
                     station.validate_png(good[:cut])
+
+    def test_image_data_must_be_one_complete_stream_of_the_described_size(self) -> None:
+        # Every chunk has a valid CRC and the file ends with IEND, so only the
+        # image data stream itself shows the damage. Pillow alone admits these
+        # and draws the missing rows blank.
+        rows = b"".join(bytes([0]) + bytes(range(256)) * 2 for _ in range(512))
+        stream = zlib.compress(rows)
+
+        def with_data(data: bytes, extra: bytes = b"") -> bytes:
+            image = png()
+            start = image.index(b"IDAT") - 4
+            return image[:start] + extra + chunk(b"IDAT", data) + chunk(b"IEND", b"")
+
+        self.assertEqual(station.validate_png(with_data(stream)), (512, 512))
+        # Empty and many small image data chunks are valid encodings.
+        split = b"".join(chunk(b"IDAT", stream[i:i + 997]) for i in range(0, len(stream), 997))
+        self.assertEqual(station.validate_png(with_data(b"")[:-24] + split + chunk(b"IEND", b"")), (512, 512))
+        # An unknown ancillary chunk may be ignored.
+        self.assertEqual(station.validate_png(with_data(stream, chunk(b"prVt", b"x"))), (512, 512))
+        cases = {
+            "stream ends after half the rows": (with_data(zlib.compress(rows[:len(rows) // 2])), "has 131328 of 262656"),
+            "stream cut off": (with_data(stream[:len(stream) // 2]), "ends early"),
+            "stream missing its checksum": (with_data(stream[:-4]), "ends early"),
+            "more rows than the header": (with_data(zlib.compress(rows + rows[:513])), "more image data"),
+            "data after the stream": (with_data(stream + b"\0\0"), "after the end"),
+            "unknown critical chunk": (with_data(stream, chunk(b"ZZZZ", b"x")), "unknown critical chunk"),
+            "image data split by another chunk": (
+                with_data(stream[:100])[:-12] + chunk(b"tEXt", b"a\0b") + chunk(b"IDAT", stream[100:])
+                + chunk(b"IEND", b""), "not consecutive"),
+            "data after IEND": (with_data(stream) + chunk(b"tEXt", b"a\0b"), "does not end with an empty IEND"),
+            "IEND with a body": (with_data(stream)[:-12] + chunk(b"IEND", b"x"), "does not end with an empty IEND"),
+            "a second IHDR": (with_data(stream, chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 3, 0, 0, 0))),
+                              "does not start with one IHDR"),
+            "invalid bit depth": (png().replace(chunk(b"IHDR", struct.pack(">IIBBBBB", 512, 512, 8, 3, 0, 0, 0)),
+                                                chunk(b"IHDR", struct.pack(">IIBBBBB", 512, 512, 16, 3, 0, 0, 0))),
+                                  "unsupported IHDR"),
+        }
+        for flag in (False, True):
+            with mock.patch.object(ImageFile, "LOAD_TRUNCATED_IMAGES", flag):
+                for name, (image, reason) in cases.items():
+                    with self.subTest(name, load_truncated=flag), self.assertRaisesRegex(ValueError, reason):
+                        station.validate_png(image)
+
+    def test_png_validation_admits_images_written_by_a_standard_encoder(self) -> None:
+        for mode in ("1", "L", "LA", "P", "RGB", "RGBA", "I;16"):
+            for options in ({}, {"optimize": True}, {"compress_level": 1}):
+                image = Image.new(mode, (512, 512))
+                image.putpixel((7, 300), 1 if mode in ("1", "P", "L", "I;16") else (1,) * len(mode))
+                buffer = io.BytesIO()
+                image.save(buffer, "PNG", **options)
+                with self.subTest(mode=mode, **options):
+                    self.assertEqual(station.validate_png(buffer.getvalue()), (512, 512))
 
     def test_png_size_is_checked_before_any_decoding(self) -> None:
         decode = AssertionError("decoded an image that should have been refused first")
