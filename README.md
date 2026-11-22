@@ -558,8 +558,10 @@ The card renders BOM's 256×256 PNG time-series tiles over the selected basemap:
    fully loaded.
 5. Treat a frame as usable only when every weather tile in view has loaded.
    A dry tile is a valid transparent image; a tile that fails after one retry
-   makes its frame unavailable. Playback skips unavailable or still-loading
-   frames, which appear dotted on the timeline.
+   makes its frame unavailable. Tiles Leaflet keeps just outside the view do
+   not count. Playback skips unavailable or still-loading frames, and neither
+   can be selected on the timeline: unavailable frames appear dotted and
+   loading frames dimmed until they are ready.
 
 Providers with separate label tiles render those labels above the weather overlay. BOM reference overlays are also kept above weather tiles so borders and districts remain readable.
 

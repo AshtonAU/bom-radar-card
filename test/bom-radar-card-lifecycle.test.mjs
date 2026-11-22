@@ -574,6 +574,32 @@ function createLeafletDouble(document, renderControlContainers = false) {
       return state.mapSize;
     }
 
+    // The view itself is modelled by `state.visibleTiles`.
+    getCenter() {
+      return { lat: this.options.center?.[0] ?? 0, lng: this.options.center?.[1] ?? 0 };
+    }
+
+    fire(eventName) {
+      for (const listener of [...(this.events[eventName] || [])]) listener({ type: eventName, target: this });
+      return this;
+    }
+
+    off(eventName, listener) {
+      this.events[eventName] = (this.events[eventName] || []).filter((candidate) => candidate !== listener);
+      return this;
+    }
+
+    // Pan to a new tile range as Leaflet does: listeners registered before the
+    // tile layers (the card's) run first, then each layer updates its tiles in
+    // its own `moveend` handler.
+    fakePan(coordsList) {
+      state.visibleTiles = coordsList;
+      this.fire('movestart');
+      this.fire('move');
+      this.fire('moveend');
+      return this;
+    }
+
     getPane(name) {
       return this.panes[name] || null;
     }
@@ -598,6 +624,7 @@ function createLeafletDouble(document, renderControlContainers = false) {
 
     removeLayer(layer) {
       this.layers = this.layers.filter((candidate) => candidate !== layer);
+      if (layer.fakeMoveEnd) this.off('moveend', layer.fakeMoveEnd);
       return this;
     }
 
@@ -617,8 +644,15 @@ function createLeafletDouble(document, renderControlContainers = false) {
   }
 
   // Mirrors the parts of Leaflet 1.9.4 GridLayer that the card relies on for
-  // weather tiles: createTile/done, the `_tiles` cache with `current` flags,
-  // and the tileloadstart/tileload/tileerror/tileunload/load events.
+  // weather tiles: createTile/done, the `_tiles` cache with `current` flags
+  // (kept for tiles within keepBuffer of the view), the visible tile range
+  // internals, the moveend update and the
+  // tileloadstart/tileload/tileerror/tileunload/load events.
+  // test/leaflet-visible-tiles.test.mjs checks the same contract against the
+  // real Leaflet.
+  const TILE_SIZE = 256;
+  const KEEP_BUFFER = 2;
+
   class FakeTileLayer {
     constructor(url = '', options = {}) {
       this.url = url;
@@ -626,6 +660,30 @@ function createLeafletDouble(document, renderControlContainers = false) {
       this.opacity = options.opacity ?? 1;
       this.listeners = {};
       this._tiles = {};
+      this._fakeRange = null;
+    }
+
+    _getTiledPixelBounds() {
+      const range = this._fakeRange;
+      return {
+        min: { x: range.min.x * TILE_SIZE, y: range.min.y * TILE_SIZE },
+        max: { x: (range.max.x + 1) * TILE_SIZE, y: (range.max.y + 1) * TILE_SIZE },
+      };
+    }
+
+    _pxBoundsToTileRange(bounds) {
+      return {
+        min: { x: Math.floor(bounds.min.x / TILE_SIZE), y: Math.floor(bounds.min.y / TILE_SIZE) },
+        max: { x: Math.ceil(bounds.max.x / TILE_SIZE) - 1, y: Math.ceil(bounds.max.y / TILE_SIZE) - 1 },
+      };
+    }
+
+    _isValidTile() {
+      return true;
+    }
+
+    _tileCoordsToKey({ x, y, z }) {
+      return `${x}:${y}:${z}`;
     }
 
     on(eventNames, listener) {
@@ -644,17 +702,33 @@ function createLeafletDouble(document, renderControlContainers = false) {
     addTo(map) {
       this._map = map;
       map.layers.push(this);
-      if (typeof this.createTile === 'function') this.fakeSetView(state.visibleTiles);
+      if (typeof this.createTile === 'function') {
+        this.fakeMoveEnd = () => this.fakeSetView(state.visibleTiles, { retainPrevious: true });
+        map.on('moveend', this.fakeMoveEnd);
+        this.fakeSetView(state.visibleTiles);
+      }
       return this;
     }
 
     // Simulate Leaflet re-rendering the view (pan or zoom) with a new tile range.
-    // Leaflet keeps some off-view tiles briefly (non-current) before pruning;
-    // pruned tiles have their request cancelled by resetting `src`.
+    // Leaflet keeps tiles within keepBuffer of the view `current`; others stay
+    // briefly (non-current) before pruning, and pruned tiles have their request
+    // cancelled by resetting `src`.
     fakeSetView(coordsList, { retainPrevious = false } = {}) {
       const keys = new Set(coordsList.map(({ x, y, z }) => `${x}:${y}:${z}`));
+      const xs = coordsList.map(({ x }) => x);
+      const ys = coordsList.map(({ y }) => y);
+      this._tileZoom = coordsList[0]?.z;
+      this._fakeRange = coordsList.length ? {
+        min: { x: Math.min(...xs), y: Math.min(...ys) },
+        max: { x: Math.max(...xs), y: Math.max(...ys) },
+      } : null;
+      const range = this._fakeRange;
+      const withinKeepBuffer = ({ x, y, z }) => range && z === this._tileZoom &&
+        x >= range.min.x - KEEP_BUFFER && x <= range.max.x + KEEP_BUFFER &&
+        y >= range.min.y - KEEP_BUFFER && y <= range.max.y + KEEP_BUFFER;
       for (const [key, tile] of Object.entries(this._tiles)) {
-        tile.current = keys.has(key);
+        tile.current = keys.has(key) || withinKeepBuffer(tile.coords);
         if (!tile.current && !retainPrevious) {
           tile.el.setAttribute?.('src', 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=');
           delete this._tiles[key];
@@ -3881,6 +3955,103 @@ test('a frame that fails after a pan gives way to the nearest complete frame', a
   assert.ok(timeline(card).children[newest].classList.contains('unavailable'));
   assert.equal(card._playing, false, 'a paused card stays paused');
   assert.equal(layerConfig.timeMode, 'past');
+  setConnected(card, false);
+});
+
+test('a loading timeline frame cannot be selected by mouse or keyboard until its imagery is ready', async () => {
+  // Slow loading: only the newest frame, requested first, arrives at startup.
+  const held = [];
+  const harness = createHarness({
+    tileResponder: (url, request) => (request.index < 2 ? true : new Promise((resolve) => held.push({ url, resolve }))),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  const newest = card._timestamps.length - 1;
+  assert.equal(card._currentFrame, newest);
+  assert.equal(card._radarLayers[0].getBomFrameState(), 'pending');
+  assert.equal(card._playing, true);
+
+  const dots = timeline(card).children;
+  const labelBefore = timeLabel(card);
+  assert.ok(dots[0].classList.contains('pending'));
+  assert.equal(dots[0].getAttribute('aria-disabled'), 'true');
+  assert.match(dots[0].getAttribute('aria-label'), / loading$/);
+  assert.equal(dots[0].disabled, undefined, 'the dot stays focusable while its frame loads');
+  assert.equal(dots[newest].getAttribute('aria-disabled'), 'false');
+
+  const assertIgnored = (how) => {
+    assert.equal(card._currentFrame, newest, `${how}: the loading frame is not selected`);
+    assert.equal(card._radarLayers[newest].opacity, 0.7, `${how}: the ready frame stays on screen`);
+    assert.equal(card._radarLayers[0].opacity, 0, `${how}: the loading frame stays hidden`);
+    assert.equal(timeLabel(card), labelBefore);
+    assert.equal(card._playing, true, `${how}: an ignored selection does not pause playback`);
+    assert.ok(harness.scheduler.activeTimeoutDelays().includes(500), `${how}: playback keeps its timer`);
+  };
+  dots[0].click();
+  assertIgnored('mouse');
+  // Enter or Space on a focused button dispatches the same click.
+  dots[0].focus();
+  dots[0].click();
+  assertIgnored('keyboard');
+  card._showFrame(0);
+  assertIgnored('direct selection');
+
+  held.filter(({ url }) => url.includes(`time=${card._timestamps[0]}`)).forEach(({ resolve }) => resolve(true));
+  await flushUntil(() => dots[0].getAttribute('aria-disabled') === 'false', 'the dot was not re-enabled');
+  assert.equal(dots[0].classList.contains('pending'), false);
+  assert.match(dots[0].getAttribute('aria-label'), /^Show /);
+  assert.equal(card.shadowRoot.activeElement, dots[0], 'keyboard focus stays on the dot');
+  assert.ok(dots[1].classList.contains('pending'), 'frames still loading stay disabled');
+
+  dots[0].click();
+  assert.equal(card._currentFrame, 0);
+  assert.equal(card._radarLayers[0].opacity, 0.7);
+  assert.equal(card._radarLayers[newest].opacity, 0);
+  assert.notEqual(timeLabel(card), labelBefore);
+  assert.equal(card._playing, false, 'selecting a ready frame pauses playback');
+  held.splice(0).forEach(({ resolve }) => resolve(true));
+  setConnected(card, false);
+});
+
+test('a failed tile kept just offscreen after a pan does not hold a complete frame unavailable', async () => {
+  let failTime = null;
+  const harness = createHarness({
+    tileResponder: (url) => !(failTime && url.includes(`time=${failTime}`)),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  card.shadowRoot.getElementById('play-btn').click();
+  const newest = card._timestamps.length - 1;
+  const map = card._map;
+  const home = [{ x: 117, y: 76, z: 7 }, { x: 118, y: 76, z: 7 }];
+  failTime = card._timestamps[newest];
+
+  // Pan west: the newest frame's newly visible tile fails.
+  map.fakePan([{ x: 116, y: 76, z: 7 }, { x: 117, y: 76, z: 7 }]);
+  await failTilesThroughRetry(harness, 1);
+  await flushUntil(() => card._currentFrame === newest - 1, 'the failed frame was not replaced');
+  const dots = timeline(card).children;
+  assert.ok(dots[newest].classList.contains('unavailable'));
+
+  // Pan back. Leaflet keeps the failed tile current within its keep buffer and
+  // reuses every other tile, so no tile event fires.
+  const requestsBefore = harness.tileRequests.length;
+  map.fakePan(home);
+  const failed = card._radarLayers[newest]._tiles['116:76:7'];
+  assert.equal(failed?.current, true, 'the failed tile is retained just offscreen');
+  assert.equal(failed.el.dataset.bomTile, 'failed');
+  assert.equal(harness.tileRequests.length, requestsBefore, 'no tile is requested again');
+  await flushUntil(() => dots[newest].getAttribute('aria-disabled') === 'false', 'the complete frame stayed unavailable');
+  assert.equal(card._radarLayers[newest].getBomFrameState(), 'ready');
+  assert.equal(dots[newest].classList.contains('unavailable'), false);
+  assert.equal(radarStatus(card), null, 'the newest observation covers the view, so data is current');
+  dots[newest].click();
+  assert.equal(card._currentFrame, newest);
+  assert.equal(card._radarLayers[newest].opacity, 0.7);
+
+  // Bringing the failed tile back into view makes the frame unusable again.
+  map.fakePan([{ x: 116, y: 76, z: 7 }, { x: 117, y: 76, z: 7 }]);
+  await flushUntil(() => card._currentFrame === newest - 1, 'the failed tile in view was ignored');
+  assert.equal(card._radarLayers[newest].opacity, 0);
+  assert.ok(dots[newest].classList.contains('unavailable'));
   setConnected(card, false);
 });
 

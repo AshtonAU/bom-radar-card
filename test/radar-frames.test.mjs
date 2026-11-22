@@ -18,14 +18,18 @@ import {
 const tile = (outcome, current = true) => ({ current, el: { outcome } });
 const outcomeOf = (el) => el.outcome;
 
-test('a frame is ready only when every current tile loaded or lies outside the grid', () => {
+test('a frame is ready only when every visible tile loaded or lies outside the grid', () => {
   assert.equal(getFrameStateFromTiles({
     a: tile(TILE_LOADED),
     b: tile(TILE_OUT_OF_BOUNDS),
-  }, outcomeOf), FRAME_READY);
-  assert.equal(getFrameStateFromTiles({ a: tile(TILE_LOADED), b: tile(undefined) }, outcomeOf), FRAME_PENDING);
-  assert.equal(getFrameStateFromTiles({}, outcomeOf), FRAME_PENDING, 'no tiles yet is not a usable frame');
-  assert.equal(getFrameStateFromTiles(undefined, outcomeOf), FRAME_PENDING);
+  }, ['a', 'b'], outcomeOf), FRAME_READY);
+  assert.equal(getFrameStateFromTiles({ a: tile(TILE_LOADED), b: tile(undefined) }, ['a', 'b'], outcomeOf), FRAME_PENDING);
+  assert.equal(getFrameStateFromTiles({ a: tile(TILE_LOADED) }, ['a', 'b'], outcomeOf), FRAME_PENDING,
+    'a visible tile Leaflet has not created yet is still loading');
+  assert.equal(getFrameStateFromTiles({ a: tile(TILE_LOADED, false) }, ['a'], outcomeOf), FRAME_PENDING,
+    'a visible tile Leaflet has not reinstated for this view is still loading');
+  assert.equal(getFrameStateFromTiles({}, [], outcomeOf), FRAME_PENDING, 'no tiles yet is not a usable frame');
+  assert.equal(getFrameStateFromTiles(undefined, null, outcomeOf), FRAME_PENDING);
 });
 
 test('one failed visible tile makes the frame unusable, even while others load', () => {
@@ -33,15 +37,16 @@ test('one failed visible tile makes the frame unusable, even while others load',
     a: tile(TILE_LOADED),
     b: tile(TILE_FAILED),
     c: tile(undefined),
-  }, outcomeOf), FRAME_FAILED);
+  }, ['a', 'b', 'c'], outcomeOf), FRAME_FAILED);
 });
 
-test('tiles retained from a previous view cannot fail or delay the current view', () => {
+test('tiles outside the visible view cannot fail or delay it, even while Leaflet keeps them current', () => {
   assert.equal(getFrameStateFromTiles({
+    keepBufferFailed: tile(TILE_FAILED),
+    keepBufferLoading: tile(undefined),
     old: tile(TILE_FAILED, false),
-    stale: tile(undefined, false),
     a: tile(TILE_LOADED),
-  }, outcomeOf), FRAME_READY);
+  }, ['a'], outcomeOf), FRAME_READY);
 });
 
 test('commit waits for the preferred frame, then falls back to the nearest usable frame', () => {

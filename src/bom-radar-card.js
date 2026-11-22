@@ -23,12 +23,14 @@ import { TILE_FAILED, TILE_OUT_OF_BOUNDS, loadImageWithRetry } from './image-ret
 import { createResizeGuardedMap, invalidateMapSizeIfVisible } from './map-resize.js';
 import {
   FRAME_FAILED,
+  FRAME_PENDING,
   FRAME_READY,
   createFrameCommitWaiter,
   findNearestReadyFrame,
   findNextPlayableFrame,
   formatDataAge,
   getFrameStateFromTiles,
+  getVisibleTileKeys,
   hasPlayableFrameAfter,
 } from './radar-frames.js';
 import {
@@ -729,7 +731,7 @@ ha-card {
   background: var(--bom-track);
   transition: background 0.15s;
 }
-.frame-dot:hover::after { background: var(--bom-muted); }
+.frame-dot:not([aria-disabled="true"]):hover::after { background: var(--bom-muted); }
 .play-btn:focus-visible, .frame-dot:focus-visible, .bom-layer-option:focus-visible,
 .bom-layer-close:focus-visible, .bom-layer-body:focus-visible {
   outline: 2px solid var(--bom-ui-accent-color, #F8FAFC);
@@ -745,6 +747,12 @@ ha-card {
 }
 .frame-dot.unavailable {
   cursor: default;
+}
+.frame-dot.pending {
+  cursor: progress;
+}
+.frame-dot.pending::after {
+  opacity: 0.45;
 }
 .frame-dot.unavailable::after {
   background: repeating-linear-gradient(90deg, var(--bom-track) 0 2px, transparent 2px 4px);
@@ -1039,9 +1047,9 @@ function getBomTileUrlForCoords(layerId, tileMatrixSet, coords, time) {
   return bomTileUrl(layerId, tileMatrixSet, coords.z, col, row, time);
 }
 
-// Leaflet events after which a frame's readiness for the current view may have
-// changed. `loading` is deliberately absent: Leaflet fires it before the new
-// tiles of a pan are registered, when the previous view could look complete.
+// Leaflet layer events after which a frame's readiness may have changed. A pan
+// or zoom that only reuses retained tiles fires none of these; the map's
+// `moveend` covers that case.
 const FRAME_STATE_EVENTS = 'tileloadstart tileload tileerror tileunload tileabort load';
 
 function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}, onFrameStateChange = null) {
@@ -1073,7 +1081,7 @@ function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}, onFra
       return tile;
     },
     getBomFrameState: function() {
-      return getFrameStateFromTiles(this._tiles, (tile) => tile?.dataset?.bomTile);
+      return getFrameStateFromTiles(this._tiles, getVisibleTileKeys(this), (tile) => tile?.dataset?.bomTile);
     },
   });
 
@@ -1582,6 +1590,7 @@ class BomRadarCard extends HTMLElement {
       this._map.attributionControl.setPrefix(false);
     }
     this._lastRadarDisplayZoom = this._map.getZoom();
+    this._map.on('moveend', () => this._handleRadarViewChange());
     this._scheduleMapResize();
 
     // Add zoom control to top-right
@@ -2439,7 +2448,21 @@ class BomRadarCard extends HTMLElement {
   }
 
   _handleCommittedFrameStateChange(layer) {
-    if (!this._radarLayers.includes(layer) || this._radarFrameSyncQueued) return;
+    if (this._radarLayers.includes(layer)) this._queueCommittedFrameSync();
+  }
+
+  // The visible tiles change with every pan or zoom, even when Leaflet only
+  // reuses tiles it retained and reports no tile events. Each tile layer
+  // updates in its own `moveend` handler, so evaluate once they all have.
+  _handleRadarViewChange() {
+    Promise.resolve().then(() => {
+      for (const batch of this._pendingRadarBatches) batch.waiter?.evaluate();
+      this._queueCommittedFrameSync();
+    });
+  }
+
+  _queueCommittedFrameSync() {
+    if (this._radarFrameSyncQueued) return;
     // Leaflet reports every tile; coalesce them into one UI update.
     this._radarFrameSyncQueued = true;
     Promise.resolve().then(() => {
@@ -2622,8 +2645,10 @@ class BomRadarCard extends HTMLElement {
     for (let i = 0; i < this._timestamps.length; i++) {
       const dot = document.createElement('button');
       dot.type = 'button';
+      // Buttons activate on click, Enter and Space alike. A frame that is still
+      // loading or failed is not selectable and leaves playback untouched.
       dot.addEventListener('click', () => {
-        if (getLayerFrameState(this._radarLayers[i]) === FRAME_FAILED) return;
+        if (getLayerFrameState(this._radarLayers[i]) !== FRAME_READY) return;
         this._stopAnimation();
         this._showFrame(i);
         this._playing = false;
@@ -2639,7 +2664,9 @@ class BomRadarCard extends HTMLElement {
     if (!Number.isInteger(index) || index < 0 || index >= this._radarLayers.length || !this._timestamps[index]) {
       return;
     }
-    if (getLayerFrameState(this._radarLayers[index]) === FRAME_FAILED) return;
+    // Only a frame that covers the view can be shown; a loading frame would
+    // read as clear weather and its time label would describe missing imagery.
+    if (getLayerFrameState(this._radarLayers[index]) !== FRAME_READY) return;
 
     for (let i = 0; i < this._radarLayers.length; i++) {
       this._radarLayers[i].setOpacity(i === index ? this._config.radar_opacity : 0);
@@ -2659,12 +2686,15 @@ class BomRadarCard extends HTMLElement {
     Array.from(timeline.children).forEach((dot, i) => {
       if (!this._timestamps[i]) return;
       const unavailable = states[i] === FRAME_FAILED;
+      const pending = states[i] === FRAME_PENDING;
       dot.className = 'frame-dot' + (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '') +
-        (unavailable ? ' unavailable' : '');
+        (unavailable ? ' unavailable' : pending ? ' pending' : '');
       dot.setAttribute('aria-pressed', String(i === this._currentFrame));
-      dot.setAttribute('aria-disabled', String(unavailable));
+      // aria-disabled rather than `disabled` keeps a focused dot focused while
+      // its frame loads, so keyboard users do not lose their place.
+      dot.setAttribute('aria-disabled', String(unavailable || pending));
       const time = formatLayerTimestamp(layerConfig, this._timestamps[i]);
-      dot.setAttribute('aria-label', unavailable ? `${time} unavailable` : `Show ${time}`);
+      dot.setAttribute('aria-label', unavailable ? `${time} unavailable` : pending ? `${time} loading` : `Show ${time}`);
     });
   }
 

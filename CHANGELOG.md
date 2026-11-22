@@ -13,6 +13,9 @@
   retry makes its frame unavailable: playback skips it, the timeline shows it
   dotted, and a displayed frame that fails after a pan gives way to the nearest
   complete one. Genuinely dry (transparent) tiles still count as valid imagery.
+  Only tiles in view count, not tiles Leaflet keeps just outside it after a pan.
+- Frames that are still loading appear dimmed on the timeline and cannot be
+  selected with the mouse or keyboard; they become selectable once ready.
 - Show **Not updated · N min old** when a refresh cannot load new imagery, and
   **BOM imagery unavailable · retrying** when nothing usable has loaded. Both
   recover automatically on the next successful refresh, and playing or paused

@@ -11,21 +11,50 @@ export const FRAME_FAILED = 'failed';
 export const DEFAULT_FRAME_READY_TIMEOUT_MS = 20_000;
 
 /**
- * Summarise Leaflet's tile cache (`GridLayer._tiles` in the pinned Leaflet
- * 1.9.4) for the current view. Tiles retained from another zoom level or a
- * previous pan are not `current` and cannot affect the result.
+ * Keys of the tiles a Leaflet grid layer needs to cover the visible map, or
+ * null when the layer has no tile level for the view.
+ *
+ * Relies on GridLayer internals of the pinned Leaflet 1.9.4 and mirrors its
+ * `_update`: the same pixel bounds, tile range and validity check, centred
+ * where a zoom animation is heading. Leaflet's `current` flag is not enough
+ * on its own: it also stays set for tiles kept within `keepBuffer` of the view
+ * after a pan.
  */
-export function getFrameStateFromTiles(tiles, getOutcome) {
-  let hasCurrentTile = false;
+export function getVisibleTileKeys(layer) {
+  const map = layer?._map;
+  if (!map || layer._tileZoom === undefined) return null;
+  const center = map._animatingZoom ? map._animateToCenter : map.getCenter();
+  const range = layer._pxBoundsToTileRange(layer._getTiledPixelBounds(center));
+  const keys = [];
+  for (let y = range.min.y; y <= range.max.y; y += 1) {
+    for (let x = range.min.x; x <= range.max.x; x += 1) {
+      const coords = { x, y, z: layer._tileZoom };
+      if (layer._isValidTile(coords)) keys.push(layer._tileCoordsToKey(coords));
+    }
+  }
+  return keys;
+}
+
+/**
+ * Summarise Leaflet's tile cache (`GridLayer._tiles`) for the visible tiles.
+ * A visible tile that Leaflet has not created yet, or that is not current for
+ * the view, is still loading. Tiles outside the visible keys cannot affect the
+ * result, however they ended.
+ */
+export function getFrameStateFromTiles(tiles, visibleKeys, getOutcome) {
+  if (!visibleKeys?.length) return FRAME_PENDING;
   let pending = false;
-  for (const tile of Object.values(tiles || {})) {
-    if (!tile?.current) continue;
-    hasCurrentTile = true;
+  for (const key of visibleKeys) {
+    const tile = tiles?.[key];
+    if (!tile?.current) {
+      pending = true;
+      continue;
+    }
     const outcome = getOutcome(tile.el);
     if (outcome === TILE_FAILED) return FRAME_FAILED;
     if (!outcome) pending = true;
   }
-  return !hasCurrentTile || pending ? FRAME_PENDING : FRAME_READY;
+  return pending ? FRAME_PENDING : FRAME_READY;
 }
 
 /** Nearest usable frame, preferring the earlier neighbour on ties. */
