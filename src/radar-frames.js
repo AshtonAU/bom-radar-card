@@ -1,0 +1,120 @@
+import { TILE_FAILED } from './image-retry.js';
+
+// A frame is usable only when every weather tile Leaflet currently needs for
+// the visible view has loaded (or lies outside the product grid). One failed
+// visible tile makes the frame unusable for that view: its transparent
+// placeholder would otherwise read as clear weather.
+export const FRAME_PENDING = 'pending';
+export const FRAME_READY = 'ready';
+export const FRAME_FAILED = 'failed';
+
+export const DEFAULT_FRAME_READY_TIMEOUT_MS = 20_000;
+
+/**
+ * Summarise Leaflet's tile cache (`GridLayer._tiles` in the pinned Leaflet
+ * 1.9.4) for the current view. Tiles retained from another zoom level or a
+ * previous pan are not `current` and cannot affect the result.
+ */
+export function getFrameStateFromTiles(tiles, getOutcome) {
+  let hasCurrentTile = false;
+  let pending = false;
+  for (const tile of Object.values(tiles || {})) {
+    if (!tile?.current) continue;
+    hasCurrentTile = true;
+    const outcome = getOutcome(tile.el);
+    if (outcome === TILE_FAILED) return FRAME_FAILED;
+    if (!outcome) pending = true;
+  }
+  return !hasCurrentTile || pending ? FRAME_PENDING : FRAME_READY;
+}
+
+/** Nearest usable frame, preferring the earlier neighbour on ties. */
+export function findNearestReadyFrame(states, index) {
+  if (states[index] === FRAME_READY) return index;
+  for (let distance = 1; distance < states.length; distance += 1) {
+    if (states[index - distance] === FRAME_READY) return index - distance;
+    if (states[index + distance] === FRAME_READY) return index + distance;
+  }
+  return -1;
+}
+
+/**
+ * Decide whether a prepared frame set can be committed.
+ * Returns the frame to display, -1 when nothing in the set is usable, or null
+ * while the decision still depends on frames that are loading.
+ */
+export function chooseCommitFrame(states, preferredIndex, { timedOut = false } = {}) {
+  if (!states.length) return -1;
+  if (states[preferredIndex] === FRAME_READY) return preferredIndex;
+  const settled = states.every((state) => state !== FRAME_PENDING);
+  if (!settled && !timedOut) return null;
+  return findNearestReadyFrame(states, preferredIndex);
+}
+
+/** Next usable frame after `current`, or -1 when there is none to move to. */
+export function findNextPlayableFrame(states, current, { wrap = true } = {}) {
+  const count = states.length;
+  for (let step = 1; step < count; step += 1) {
+    const index = current + step;
+    if (index >= count && !wrap) return -1;
+    if (states[index % count] === FRAME_READY) return index % count;
+  }
+  return -1;
+}
+
+export function hasPlayableFrameAfter(states, current) {
+  return states.slice(current + 1).some((state) => state !== FRAME_FAILED);
+}
+
+/**
+ * Wait for a prepared frame set to become usable for the current view.
+ * `evaluate()` is called whenever a tile in the set changes; the timeout bounds
+ * how long a slow or partial set can hold up a decision.
+ */
+export function createFrameCommitWaiter({
+  preferredIndex,
+  getStates,
+  timeoutMs = DEFAULT_FRAME_READY_TIMEOUT_MS,
+  schedule = setTimeout,
+  cancelSchedule = clearTimeout,
+}) {
+  let resolvePromise;
+  let settled = false;
+  let timedOut = false;
+  let timer = null;
+  const promise = new Promise((resolve) => { resolvePromise = resolve; });
+
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) cancelSchedule(timer);
+    timer = null;
+    resolvePromise(result);
+  };
+  const evaluate = () => {
+    if (settled) return;
+    const index = chooseCommitFrame(getStates(), preferredIndex, { timedOut });
+    if (index === null) return;
+    finish(index >= 0 ? { status: 'ready', index } : { status: 'unavailable' });
+  };
+  timer = schedule(() => {
+    timer = null;
+    timedOut = true;
+    evaluate();
+  }, timeoutMs);
+
+  return {
+    promise,
+    evaluate,
+    cancel: () => finish({ status: 'cancelled' }),
+    get settled() { return settled; },
+  };
+}
+
+export function formatDataAge(ageMs) {
+  const minutes = Math.max(0, Math.floor((Number.isFinite(ageMs) ? ageMs : 0) / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours} h`;
+  return `${Math.floor(hours / 24)} days`;
+}

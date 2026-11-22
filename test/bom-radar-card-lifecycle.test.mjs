@@ -409,15 +409,46 @@ class FakeHTMLElement extends FakeElement {
   }
 }
 
+// Weather tile <img> elements. Loads resolve through the harness tile
+// responder: true loads, false errors, undefined stays pending, or a promise.
+class FakeImageElement extends FakeElement {
+  constructor(ownerDocument) {
+    super('img', ownerDocument);
+    this.onload = null;
+    this.onerror = null;
+  }
+
+  get src() {
+    return this.attributes.src ?? '';
+  }
+
+  set src(value) {
+    const url = String(value);
+    this.attributes.src = url;
+    if (!url || url.startsWith('data:')) return;
+    const requests = this.ownerDocument.tileRequests;
+    const request = { image: this, url, index: requests.length };
+    requests.push(request);
+    Promise.resolve(this.ownerDocument.tileResponder(url, request)).then((available) => {
+      if (available === undefined || this.attributes.src !== url) return;
+      if (available) this.onload?.();
+      else this.onerror?.();
+    });
+  }
+}
+
 class FakeDocument extends FakeElement {
   constructor() {
     super('#document', null);
     this.ownerDocument = this;
     this.head = new FakeElement('head', this);
+    this.tileRequests = [];
+    this.tileResponder = () => true;
   }
 
   createElement(localName) {
     if (localName === 'template') return new FakeTemplate(this);
+    if (localName === 'img') return new FakeImageElement(this);
     return new FakeElement(localName, this);
   }
 }
@@ -501,6 +532,9 @@ function createLeafletDouble(document, renderControlContainers = false) {
     maps: [],
     tileLayerCalls: [],
     tileLayerThrows: false,
+    // Two in-bounds tiles near Sydney for both BOM tile matrix sets at z7.
+    visibleTiles: [{ x: 117, y: 76, z: 7 }, { x: 118, y: 76, z: 7 }],
+    mapSize: { x: 640, y: 400 },
   };
 
   class FakeMap {
@@ -534,6 +568,10 @@ function createLeafletDouble(document, renderControlContainers = false) {
 
     getZoom() {
       return this.options.zoom;
+    }
+
+    getSize() {
+      return state.mapSize;
     }
 
     getPane(name) {
@@ -578,17 +616,67 @@ function createLeafletDouble(document, renderControlContainers = false) {
     }
   }
 
+  // Mirrors the parts of Leaflet 1.9.4 GridLayer that the card relies on for
+  // weather tiles: createTile/done, the `_tiles` cache with `current` flags,
+  // and the tileloadstart/tileload/tileerror/tileunload/load events.
   class FakeTileLayer {
     constructor(url = '', options = {}) {
       this.url = url;
       this.options = options;
       this.opacity = options.opacity ?? 1;
+      this.listeners = {};
+      this._tiles = {};
+    }
+
+    on(eventNames, listener) {
+      eventNames.split(/\s+/).forEach((eventName) => {
+        this.listeners[eventName] ||= [];
+        this.listeners[eventName].push(listener);
+      });
+      return this;
+    }
+
+    fire(eventName, data = {}) {
+      for (const listener of this.listeners[eventName] || []) listener({ type: eventName, target: this, ...data });
+      return this;
     }
 
     addTo(map) {
       this._map = map;
       map.layers.push(this);
+      if (typeof this.createTile === 'function') this.fakeSetView(state.visibleTiles);
       return this;
+    }
+
+    // Simulate Leaflet re-rendering the view (pan or zoom) with a new tile range.
+    // Leaflet keeps some off-view tiles briefly (non-current) before pruning;
+    // pruned tiles have their request cancelled by resetting `src`.
+    fakeSetView(coordsList, { retainPrevious = false } = {}) {
+      const keys = new Set(coordsList.map(({ x, y, z }) => `${x}:${y}:${z}`));
+      for (const [key, tile] of Object.entries(this._tiles)) {
+        tile.current = keys.has(key);
+        if (!tile.current && !retainPrevious) {
+          tile.el.setAttribute?.('src', 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=');
+          delete this._tiles[key];
+          this.fire('tileunload', { tile: tile.el, coords: tile.coords });
+        }
+      }
+      for (const coords of coordsList) {
+        const key = `${coords.x}:${coords.y}:${coords.z}`;
+        if (this._tiles[key]) continue;
+        const el = this.createTile({ ...coords }, (error, tile) => this.fakeTileReady(key, error, tile));
+        this._tiles[key] = { el, coords, current: true };
+        this.fire('tileloadstart', { tile: el, coords });
+      }
+    }
+
+    fakeTileReady(key, error, tileElement) {
+      if (error) this.fire('tileerror', { error, tile: tileElement });
+      const tile = this._tiles[key];
+      if (!tile) return;
+      tile.loaded = Date.now();
+      if (!error) this.fire('tileload', { tile: tile.el });
+      if (Object.values(this._tiles).every((candidate) => candidate.loaded)) this.fire('load');
     }
 
     setOpacity(opacity) {
@@ -726,8 +814,14 @@ function evaluateLifecycleBundle(sandbox) {
   new vm.Script(lifecycleBundle, { filename: 'bom-radar-card.lifecycle-bundle.js' }).runInContext(sandbox);
 }
 
-function createHarness({ tileLayerThrows = false, imageResponder = () => true, renderControlContainers = false } = {}) {
+function createHarness({
+  tileLayerThrows = false,
+  imageResponder = () => true,
+  tileResponder = () => true,
+  renderControlContainers = false,
+} = {}) {
   const document = new FakeDocument();
+  document.tileResponder = tileResponder;
   currentDocument = document;
   const customElements = createCustomElementsRegistry();
   const scheduler = createScheduler();
@@ -846,6 +940,7 @@ function createHarness({ tileLayerThrows = false, imageResponder = () => true, r
     observerState,
     sandbox,
     scheduler,
+    tileRequests: document.tileRequests,
     window,
   };
 }
@@ -1257,7 +1352,7 @@ test('leaves the previous radar layers mounted if a refresh replacement throws',
   const originalMapLayers = [...card._map.layers];
   const originalTileLayerExtend = harness.sandbox.__leafletTestDouble.TileLayer.extend;
   let partiallyAddedLayer = null;
-  harness.sandbox.__leafletTestDouble.TileLayer.extend = () => class {
+  harness.sandbox.__leafletTestDouble.TileLayer.extend = (prototype) => class extends originalTileLayerExtend(prototype) {
     addTo(map) {
       partiallyAddedLayer = this;
       map.layers.push(this);
@@ -1306,7 +1401,7 @@ test('rolls a failed product switch back without mislabelling the previous radar
   const originalTimeLabel = card.shadowRoot.getElementById('time-label').textContent;
   const originalTileLayerExtend = harness.sandbox.__leafletTestDouble.TileLayer.extend;
   let partiallyAddedLayer = null;
-  harness.sandbox.__leafletTestDouble.TileLayer.extend = () => class {
+  harness.sandbox.__leafletTestDouble.TileLayer.extend = (prototype) => class extends originalTileLayerExtend(prototype) {
     addTo(map) {
       partiallyAddedLayer = this;
       map.layers.push(this);
@@ -1380,7 +1475,7 @@ test('rolls A-to-B-pending then C-failed back to the committed A product', async
 
   const originalTileLayerExtend = harness.sandbox.__leafletTestDouble.TileLayer.extend;
   let partiallyAddedCLayer = null;
-  harness.sandbox.__leafletTestDouble.TileLayer.extend = () => class {
+  harness.sandbox.__leafletTestDouble.TileLayer.extend = (prototype) => class extends originalTileLayerExtend(prototype) {
     addTo(map) {
       partiallyAddedCLayer = this;
       map.layers.push(this);
@@ -3443,5 +3538,401 @@ test('locked map allows the first wake swipe to scroll without activating hidden
   assert.equal(dispatchToolbarActivity(content, 'pointerdown', map).defaultPrevented, undefined);
   dispatchToolbarActivity(harness.window, 'pointercancel', map);
   assert.equal(dispatchToolbarActivity(content, 'click', map).defaultPrevented, undefined);
+  setConnected(card, false);
+});
+
+// --- Keeping the last usable radar frame on screen -------------------------
+
+function setClockOffset(harness, offsetMs) {
+  harness.RealDate ||= vm.runInContext('Date', harness.sandbox);
+  const RealDate = harness.RealDate;
+  harness.sandbox.Date = class extends RealDate {
+    constructor(...args) {
+      super(...(args.length ? args : [RealDate.now() + offsetMs]));
+    }
+
+    static now() {
+      return RealDate.now() + offsetMs;
+    }
+  };
+}
+
+function radarFrameLayers(card) {
+  return card._map.layers.filter((layer) => typeof layer.createTile === 'function');
+}
+
+function radarStatus(card) {
+  return card.shadowRoot.querySelector('.radar-status');
+}
+
+function timeLabel(card) {
+  return card.shadowRoot.getElementById('time-label').textContent;
+}
+
+async function failTilesThroughRetry(harness, count) {
+  await flushUntil(
+    () => harness.scheduler.activeTimeoutDelays().filter((delay) => delay === 1000).length >= count,
+    `expected ${count} tile retries to be scheduled`,
+  );
+  for (let retry = 0; retry < count; retry += 1) harness.scheduler.runNextTimeout(1000);
+}
+
+async function drainMicrotasks() {
+  for (let attempt = 0; attempt < 20; attempt += 1) await Promise.resolve();
+}
+
+function runAnimationStep(harness) {
+  const delay = harness.scheduler.activeTimeoutDelays().find((candidate) => candidate === 500 || candidate === 1500);
+  assert.ok(delay, 'expected a playback timer');
+  harness.scheduler.runNextTimeout(delay);
+}
+
+test('a throttled refresh keeps the visible frame and time until the replacement frame is ready', async () => {
+  let holdTiles = false;
+  const held = [];
+  const harness = createHarness({
+    tileResponder: () => (holdTiles ? new Promise((resolve) => held.push(resolve)) : true),
+  });
+  const card = await initializeCard(harness, issueConfig({ show_layer_label: true }));
+  const originalLayers = [...card._radarLayers];
+  const visibleLayer = originalLayers[card._currentFrame];
+  const originalLabel = timeLabel(card);
+  assert.equal(visibleLayer.opacity, 0.7);
+
+  setClockOffset(harness, 10 * 60_000);
+  holdTiles = true;
+  const refresh = card._refreshData();
+  await flushUntil(() => held.length === 18, 'replacement tiles were not requested');
+  await drainMicrotasks();
+
+  const prepared = radarFrameLayers(card).filter((layer) => !originalLayers.includes(layer));
+  assert.equal(prepared.length, 9, 'the replacement set is prepared behind the visible one');
+  assert.ok(prepared.every((layer) => layer.opacity === 0), 'replacement frames stay hidden while loading');
+  assert.equal(visibleLayer.opacity, 0.7, 'no blank flash: the visible frame stays on screen');
+  assert.ok(card._radarLayers.every((layer, index) => layer === originalLayers[index]));
+  assert.equal(timeLabel(card), originalLabel, 'the time label does not move ahead of the imagery');
+  assert.ok(harness.scheduler.activeTimeoutDelays().includes(500), 'playback continues while preparing');
+
+  held.splice(0).forEach((resolve) => resolve(true));
+  await refresh;
+
+  assert.ok(originalLayers.every((layer) => !card._map.hasLayer(layer)), 'the old frames are removed on commit');
+  assert.equal(radarFrameLayers(card).length, 9);
+  assert.deepEqual(card._radarLayers.map((layer) => layer.opacity > 0), card._radarLayers.map((_, index) => index === card._currentFrame));
+  assert.notEqual(timeLabel(card), originalLabel, 'imagery and time label change together');
+  assert.equal(radarStatus(card), null);
+  setConnected(card, false);
+});
+
+test('a genuinely dry frame, whose tiles load fully transparent, counts as current imagery', async () => {
+  // BOM serves dry areas as valid transparent PNGs. Loading, not pixel content,
+  // decides whether a tile is usable.
+  const harness = createHarness({ tileResponder: () => true });
+  const card = await initializeCard(harness, issueConfig());
+  const frame = card._radarLayers[card._currentFrame];
+  assert.ok(Object.values(frame._tiles).every((tile) => tile.el.dataset.bomTile === 'loaded'));
+  assert.equal(frame.getBomFrameState(), 'ready');
+  assert.equal(radarStatus(card), null);
+  assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-stale-radar'), false);
+  setConnected(card, false);
+});
+
+test('losing the network keeps the previous frames with their actual time and age, then recovers', async () => {
+  let offline = false;
+  const harness = createHarness({
+    imageResponder: () => !offline,
+    tileResponder: () => !offline,
+  });
+  const card = await initializeCard(harness, issueConfig());
+  const originalLayers = [...card._radarLayers];
+  const originalTimestamps = [...card._timestamps];
+  const originalLabel = timeLabel(card);
+
+  setClockOffset(harness, 20 * 60_000);
+  offline = true;
+  const refresh = card._refreshData();
+  await failTilesThroughRetry(harness, 18);
+  await refresh;
+
+  assert.ok(card._radarLayers.every((layer, index) => layer === originalLayers[index]));
+  assert.ok(originalLayers.every((layer) => card._map.hasLayer(layer)));
+  assert.equal(radarFrameLayers(card).length, 9, 'the failed replacement set is discarded');
+  assert.equal(JSON.stringify(card._timestamps), JSON.stringify(originalTimestamps));
+  assert.equal(timeLabel(card), originalLabel, 'the time label never advances over old imagery');
+  assert.equal(card._radarLayers[card._currentFrame].opacity, 0.7);
+  assert.equal(radarStatus(card).dataset.state, 'stale');
+  assert.match(radarStatus(card).textContent, /^Not updated · (2\d|3\d) min old$/);
+  assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-stale-radar'), true);
+  assert.ok(harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500),
+    'playback of the retained frames continues');
+  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /Refresh failed/);
+
+  offline = false;
+  await card._refreshData();
+  assert.ok(originalLayers.every((layer) => !card._map.hasLayer(layer)), 'the next successful refresh recovers');
+  assert.notEqual(timeLabel(card), originalLabel);
+  assert.equal(radarStatus(card), null);
+  assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-stale-radar'), false);
+  setConnected(card, false);
+});
+
+test('a refresh that never completes is abandoned after a bounded wait', async () => {
+  let stalled = false;
+  const harness = createHarness({ tileResponder: () => (stalled ? undefined : true) });
+  const card = await initializeCard(harness, issueConfig());
+  const originalLayers = [...card._radarLayers];
+  stalled = true;
+  const refresh = card._refreshData();
+  await flushUntil(() => harness.scheduler.activeTimeoutDelays().includes(20_000));
+  harness.scheduler.runNextTimeout(20_000);
+  await refresh;
+
+  assert.ok(card._radarLayers.every((layer, index) => layer === originalLayers[index]));
+  assert.equal(radarFrameLayers(card).length, 9);
+  assert.equal(radarStatus(card).dataset.state, 'stale');
+  assert.equal(harness.scheduler.activeTimeoutDelays().includes(20_000), false);
+  setConnected(card, false);
+});
+
+test('one failed visible tile keeps its frame off screen and out of playback', async () => {
+  let failingUrl = null;
+  let failFromRequest = Infinity;
+  const harness = createHarness({
+    tileResponder: (url, request) => {
+      // The newest frame is requested first; fail its second tile.
+      if (failingUrl === null && request.index === failFromRequest + 1) failingUrl = url;
+      return url !== failingUrl;
+    },
+  });
+  const card = await initializeCard(harness, issueConfig());
+
+  setClockOffset(harness, 5 * 60_000);
+  failFromRequest = harness.tileRequests.length;
+  const refresh = card._refreshData();
+  await failTilesThroughRetry(harness, 1);
+  await refresh;
+
+  assert.ok(failingUrl);
+  const newest = card._timestamps.length - 1;
+  assert.ok(failingUrl.includes(`time=${card._timestamps[newest]}`));
+  assert.equal(card._radarLayers[newest].getBomFrameState(), 'failed');
+  assert.equal(card._currentFrame, newest - 1, 'the nearest complete frame is shown instead');
+  assert.equal(card._radarLayers[newest].opacity, 0);
+  const dots = timeline(card).children;
+  assert.ok(dots[newest].classList.contains('unavailable'));
+  assert.equal(dots[newest].getAttribute('aria-disabled'), 'true');
+  assert.match(dots[newest].getAttribute('aria-label'), / unavailable$/);
+  assert.equal(radarStatus(card).dataset.state, 'stale', 'the newest observation is missing, so data is not current');
+  assert.match(radarStatus(card).textContent, /^Not updated · \d+ min old$/);
+  const labelBefore = timeLabel(card);
+  dots[newest].click();
+  assert.equal(card._currentFrame, newest - 1, 'an unavailable frame cannot be selected');
+  assert.equal(timeLabel(card), labelBefore);
+  assert.equal(card._playing, true, 'ignored clicks do not pause playback');
+
+  const visited = new Set();
+  for (let step = 0; step < 20; step += 1) {
+    runAnimationStep(harness);
+    visited.add(card._currentFrame);
+  }
+  assert.equal(visited.has(newest), false, 'playback skips the unavailable frame');
+  assert.equal(visited.size, card._timestamps.length - 1);
+  setConnected(card, false);
+});
+
+test('a layer switch with tile requests in flight is discarded when the user switches again', async () => {
+  const heldRainRate = [];
+  let holdRainRate = false;
+  const harness = createHarness({
+    tileResponder: (url) => (holdRainRate && url.includes(BOM_LAYERS.rain_rate.id)
+      ? new Promise((resolve) => heldRainRate.push(resolve)) : true),
+  });
+  const card = await initializeCard(harness, issueConfig({ show_layer_label: true, show_layer_switcher: true }));
+  const reflectivityLayers = [...card._radarLayers];
+
+  holdRainRate = true;
+  const toRainRate = card._setLayer('rain_rate');
+  await flushUntil(() => heldRainRate.length === 18, 'rain-rate tiles were not requested');
+  const rainRateLayers = radarFrameLayers(card).filter((layer) => !reflectivityLayers.includes(layer));
+  assert.equal(rainRateLayers.length, 9);
+  assert.equal(card._committedRadarLayerKey, 'reflectivity');
+  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /Rain reflectivity/);
+  assert.equal(card._radarLayers[card._currentFrame].opacity, 0.7);
+
+  await card._setLayer('air_temperature');
+  assert.equal(card._committedRadarLayerKey, 'air_temperature');
+  assert.ok(rainRateLayers.every((layer) => !card._map.hasLayer(layer)), 'in-flight frames are removed');
+
+  heldRainRate.forEach((resolve) => resolve(true));
+  await toRainRate;
+  await drainMicrotasks();
+  assert.equal(card._config.layer, 'air_temperature');
+  assert.equal(card._committedRadarLayerKey, 'air_temperature');
+  assert.ok(rainRateLayers.every((layer) => !card._map.hasLayer(layer)), 'late tiles cannot commit');
+  assert.equal(radarFrameLayers(card).length, card._timestamps.length);
+  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /Air temperature/);
+  setConnected(card, false);
+});
+
+test('a pan during preparation discards late results from the previous view', async () => {
+  let holdTiles = false;
+  const held = [];
+  const harness = createHarness({
+    tileResponder: (url) => (holdTiles ? new Promise((resolve) => held.push({ url, resolve })) : true),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  const originalLayers = [...card._radarLayers];
+
+  setClockOffset(harness, 5 * 60_000);
+  holdTiles = true;
+  const refresh = card._refreshData();
+  await flushUntil(() => held.length === 18);
+  const previousView = held.splice(0);
+
+  // Leaflet moves every layer to the new view and keeps the old tiles briefly.
+  for (const layer of radarFrameLayers(card)) layer.fakeSetView([{ x: 119, y: 77, z: 7 }], { retainPrevious: true });
+  await flushUntil(() => held.length === 18, 'new view tiles were not requested');
+  previousView.forEach(({ resolve }) => resolve(false));
+  await failTilesThroughRetry(harness, 18);
+  await drainMicrotasks();
+  assert.ok(card._radarLayers.every((layer, index) => layer === originalLayers[index]),
+    'nothing commits while the current view is still loading');
+
+  holdTiles = false;
+  held.splice(0).forEach(({ resolve }) => resolve(true));
+  await refresh;
+  assert.ok(originalLayers.every((layer) => !card._map.hasLayer(layer)));
+  assert.equal(card._radarLayers[card._currentFrame].getBomFrameState(), 'ready',
+    'failures from tiles outside the current view are ignored');
+  assert.equal(radarStatus(card), null);
+  setConnected(card, false);
+});
+
+test('disconnecting during preparation removes the pending frames and their timers', async () => {
+  let holdTiles = false;
+  const held = [];
+  const harness = createHarness({
+    tileResponder: () => (holdTiles ? new Promise((resolve) => held.push(resolve)) : true),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  holdTiles = true;
+  const map = card._map;
+  const refresh = card._refreshData();
+  await flushUntil(() => held.length === 18);
+  setConnected(card, false);
+  held.forEach((resolve) => resolve(true));
+  await refresh;
+
+  assert.equal(map.layers.length, 0);
+  assert.equal(card._radarLayers.length, 0);
+  assert.equal(card._pendingRadarBatches.size, 0);
+  assert.equal(harness.scheduler.activeTimeoutDelays().includes(20_000), false);
+  assert.equal(radarStatus(card), null);
+});
+
+test('startup without usable imagery shows an unavailable state and the next refresh recovers', async () => {
+  let offline = true;
+  const harness = createHarness({
+    imageResponder: () => !offline,
+    tileResponder: () => !offline,
+  });
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  card.hass = issueHass();
+  setConnected(card, true);
+  await failTilesThroughRetry(harness, 18);
+  await flushUntil(() => card.shadowRoot.getElementById('loading')?.classList.contains('hidden'));
+
+  assert.equal(radarStatus(card).dataset.state, 'unavailable');
+  assert.equal(radarStatus(card).textContent, 'BOM imagery unavailable · retrying');
+  assert.equal(timeLabel(card), '--:--');
+  assert.equal(timeline(card).children.length, 0);
+  assert.equal(radarFrameLayers(card).length, 0, 'no transparent placeholders are left on the map');
+  assert.equal(harness.scheduler.intervals.size, 1, 'the regular refresh remains scheduled');
+  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /unavailable at startup/);
+
+  offline = false;
+  await [...harness.scheduler.intervals.values()][0].callback();
+  assert.equal(timeline(card).children.length, 9);
+  assert.notEqual(timeLabel(card), '--:--');
+  assert.equal(radarStatus(card), null);
+  assert.ok(harness.scheduler.activeTimeoutDelays().includes(500), 'playback starts once imagery arrives');
+  setConnected(card, false);
+});
+
+test('a frame that fails after a pan gives way to the nearest complete frame', async () => {
+  let failNewest = null;
+  const harness = createHarness({
+    tileResponder: (url) => !(failNewest && url.includes(`time=${failNewest}`)),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  card.shadowRoot.getElementById('play-btn').click();
+  assert.equal(card._playing, false);
+  const newest = card._timestamps.length - 1;
+  assert.equal(card._currentFrame, newest);
+  failNewest = card._timestamps[newest];
+
+  for (const layer of radarFrameLayers(card)) layer.fakeSetView([{ x: 119, y: 77, z: 7 }]);
+  await failTilesThroughRetry(harness, 1);
+  await flushUntil(() => card._currentFrame === newest - 1, 'the failed frame was not replaced');
+  assert.equal(card._radarLayers[newest].opacity, 0);
+  assert.equal(card._radarLayers[newest - 1].opacity, 0.7);
+  const layerConfig = BOM_LAYERS.reflectivity;
+  assert.ok(timeline(card).children[newest].classList.contains('unavailable'));
+  assert.equal(card._playing, false, 'a paused card stays paused');
+  assert.equal(layerConfig.timeMode, 'past');
+  setConnected(card, false);
+});
+
+test('refresh preserves a paused card and its timers in both success and failure', async () => {
+  let offline = false;
+  const harness = createHarness({ tileResponder: () => !offline });
+  const card = await initializeCard(harness, issueConfig());
+  card.shadowRoot.getElementById('play-btn').click();
+  assert.equal(card._playing, false);
+
+  setClockOffset(harness, 5 * 60_000);
+  await card._refreshData();
+  assert.equal(card._playing, false);
+  assert.equal(harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500), false);
+
+  offline = true;
+  setClockOffset(harness, 10 * 60_000);
+  const refresh = card._refreshData();
+  await failTilesThroughRetry(harness, 18);
+  await refresh;
+  assert.equal(card._playing, false);
+  assert.match(card.shadowRoot.getElementById('play-btn').getAttribute('aria-label'), /Play animation/);
+  assert.equal(harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500), false);
+  setConnected(card, false);
+});
+
+test('a card started while hidden commits its frames and loads tiles once visible', async () => {
+  const harness = createHarness();
+  harness.leafletState.mapSize = { x: 0, y: 0 };
+  harness.leafletState.visibleTiles = [];
+  const card = await initializeCard(harness, issueConfig());
+  assert.equal(card._radarLayers.length, 9, 'no tiles are needed while hidden');
+  assert.equal(radarStatus(card), null);
+
+  harness.leafletState.mapSize = { x: 640, y: 400 };
+  for (const layer of radarFrameLayers(card)) layer.fakeSetView([{ x: 117, y: 76, z: 7 }]);
+  await drainMicrotasks();
+  assert.ok(card._radarLayers.every((layer) => layer.getBomFrameState() === 'ready'));
+  setConnected(card, false);
+});
+
+test('a visible card whose view has no tiles yet waits rather than committing blank frames', async () => {
+  const harness = createHarness();
+  harness.leafletState.visibleTiles = [];
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  card.hass = issueHass();
+  setConnected(card, true);
+  await flushUntil(() => harness.scheduler.activeTimeoutDelays().includes(20_000));
+  await drainMicrotasks();
+  assert.equal(card._radarLayers.length, 0);
+  harness.scheduler.runNextTimeout(20_000);
+  await flushUntil(() => radarStatus(card)?.dataset.state === 'unavailable');
   setConnected(card, false);
 });

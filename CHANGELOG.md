@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Keep the last complete radar frame on screen through refreshes. Replacement
+  frames load behind the visible ones and the imagery, product label and time
+  label change together once the new frame has fully loaded for the current
+  view. A slow or failed refresh no longer blanks the map or advances the time
+  over old imagery.
+- Stop showing failed weather tiles as clear weather. A tile that fails its
+  retry makes its frame unavailable: playback skips it, the timeline shows it
+  dotted, and a displayed frame that fails after a pan gives way to the nearest
+  complete one. Genuinely dry (transparent) tiles still count as valid imagery.
+- Show **Not updated · N min old** when a refresh cannot load new imagery, and
+  **BOM imagery unavailable · retrying** when nothing usable has loaded. Both
+  recover automatically on the next successful refresh, and playing or paused
+  playback is preserved throughout.
+
 ## v1.15.0 - 2026-10-16
 
 ### Added
