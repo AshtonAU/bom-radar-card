@@ -70,12 +70,15 @@ export function findNearestReadyFrame(states, index) {
 /**
  * Decide whether a prepared frame set can be committed.
  * Returns the frame to display, -1 when nothing in the set is usable, or null
- * while the decision still depends on frames that are loading.
+ * while the decision still depends on frames that are loading. With
+ * `waitForAll`, the decision waits until every frame has loaded or failed
+ * (or the wait times out), so a sequence can be shown complete.
  */
-export function chooseCommitFrame(states, preferredIndex, { timedOut = false } = {}) {
+export function chooseCommitFrame(states, preferredIndex, { timedOut = false, waitForAll = false } = {}) {
   if (!states.length) return -1;
-  if (states[preferredIndex] === FRAME_READY) return preferredIndex;
   const settled = states.every((state) => state !== FRAME_PENDING);
+  if (waitForAll && !settled && !timedOut) return null;
+  if (states[preferredIndex] === FRAME_READY) return preferredIndex;
   if (!settled && !timedOut) return null;
   return findNearestReadyFrame(states, preferredIndex);
 }
@@ -103,6 +106,7 @@ export function hasPlayableFrameAfter(states, current) {
 export function createFrameCommitWaiter({
   preferredIndex,
   getStates,
+  waitForAll = false,
   timeoutMs = DEFAULT_FRAME_READY_TIMEOUT_MS,
   schedule = setTimeout,
   cancelSchedule = clearTimeout,
@@ -122,7 +126,7 @@ export function createFrameCommitWaiter({
   };
   const evaluate = () => {
     if (settled) return;
-    const index = chooseCommitFrame(getStates(), preferredIndex, { timedOut });
+    const index = chooseCommitFrame(getStates(), preferredIndex, { timedOut, waitForAll });
     if (index === null) return;
     finish(index >= 0 ? { status: 'ready', index } : { status: 'unavailable' });
   };

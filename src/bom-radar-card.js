@@ -39,7 +39,45 @@ import {
   shouldShowRadarCoverage,
   supportsRadarCoverageLayer,
 } from './radar-coverage.js';
+import {
+  RADAR_STATIONS,
+  getNearestRadarStation,
+  getRadarStation,
+  getRangeRingDistances,
+  getRangeRingLabelPosition,
+  getRetiredRadarStation,
+  hasRadarStationValue,
+  supportsRadarRangeRings,
+} from './radar-stations.js';
 import { replaceShadowContentPreservingCardMod } from './shadow-content.js';
+import {
+  STATION_IMAGE_LAYERS_ABOVE,
+  STATION_IMAGE_LAYERS_BELOW,
+  STATION_CATALOGUE_RETRY_MS,
+  STATION_IMAGE_TIMEOUT_MS,
+  STATION_LOADING_RETRY_MS,
+  STATION_MANIFEST_TIMEOUT_MS,
+  STATION_MIN_OVERLAY_SIZE,
+  STATION_POLL_MS,
+  STATION_STALE_MS,
+  STATION_STARTUP_WAIT_MS,
+  classifyStationError,
+  fetchStationCatalogueStatus,
+  getDefaultStationRange,
+  getHassConnectionKey,
+  getStationApiPath,
+  getStationProduct,
+  getStationProductId,
+  getStationRanges,
+  getStationsWithProducts,
+  isStationManifestFresh,
+  loadStationImage,
+  normalizeStationProductValue,
+  parseStationManifest,
+  parseStationProductId,
+  withStationDeadline,
+} from './station-products.js';
+import { searchRadarStations } from './station-search.js';
 import {
   createImageAvailabilityProbe,
   createTimestampAvailabilityResolver,
@@ -84,6 +122,7 @@ const SUN_ENTITY_ID = 'sun.sun';
 const HALF_EXTENT = 20037508.342789244;
 const WORLD_EXTENT = HALF_EXTENT * 2;
 const MAX_BOM_MAPSERVER_NATIVE_ZOOM = 10;
+const RADAR_RANGE_PANE = 'bomRadarRangePane';
 const RADAR_COVERAGE_PANE = 'bomRadarCoveragePane';
 const RADAR_COVERAGE_PANE_Z_INDEX = 350;
 const BOM_REFERENCE_OVERLAY_BASE_URL = 'https://api.bom.gov.au/apikey/v1/mapping/overlays';
@@ -548,6 +587,11 @@ const LEAFLET_CSS = `
 .leaflet-control-attribution{background:var(--bom-panel-background)!important;color:var(--bom-muted);font-size:10px;padding:2px 6px;border-radius:var(--bom-attribution-radius);line-height:1.4}
 .leaflet-control-attribution a{color:var(--bom-text);text-decoration:underline;text-underline-offset:2px}
 .leaflet-touch .leaflet-control-zoom a{font-size:18px}
+.bom-range-ring{filter:drop-shadow(0 1px 1px #0008)}
+.bom-range-label{color:var(--bom-text);background:var(--bom-surface);border-radius:3px;font:11px/20px var(--bom-font-family);text-align:center;white-space:nowrap;pointer-events:none}
+.bom-radar-station{pointer-events:none}
+.bom-radar-station::before{content:'';position:absolute;left:2px;top:2px;width:8px;height:8px;border:2px solid #fff;border-radius:50%;background:#374151;box-shadow:0 0 2px #000}
+.bom-radar-station span{position:absolute;left:6px;top:16px;transform:translateX(-50%);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 5px;border-radius:3px;color:var(--bom-text);background:var(--bom-surface);font:11px/18px var(--bom-font-family)}
 .bom-recenter-control{border:none}
 .bom-recenter-button{appearance:none;-webkit-appearance:none;background:transparent;color:var(--bom-text);width:var(--bom-control-size);height:var(--bom-control-size);padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:var(--bom-control-radius);cursor:pointer;transition:background 0.15s,color 0.15s,opacity 0.15s}
 .bom-recenter-button svg{width:16px;height:16px}
@@ -764,9 +808,7 @@ ha-card {
   left: 8px;
   bottom: 8px;
   z-index: 4;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  display: block;
   max-width: calc(100% - 16px);
   box-sizing: border-box;
   padding: 3px 9px;
@@ -786,7 +828,9 @@ ha-card {
 }
 .radar-status::before {
   content: '';
-  flex-shrink: 0;
+  display: inline-block;
+  margin: 0 6px 1px 0;
+  vertical-align: middle;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -800,6 +844,45 @@ ha-card {
 }
 .card-content.has-stale-radar .time-label {
   color: var(--warning-color, #e59b0c);
+}
+
+/* Station imagery: BOM's square product at its native aspect ratio,
+   letterboxed and kept clear of the playback bar. */
+.station-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  background: #10161d;
+  border-radius: var(--bom-card-radius, var(--ha-card-border-radius, var(--ha-border-radius-lg, 12px)));
+}
+.station-scene[hidden] {
+  display: none;
+}
+.station-viewport {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+}
+.card-content.has-playback .station-viewport {
+  bottom: calc(var(--bom-control-size) + 16px);
+}
+.station-box {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
+}
+.station-box img, .station-frames {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+}
+.card-content.is-station :is(.leaflet-top.leaflet-right, .legend-card) {
+  display: none;
 }
 
 /* Time label */
@@ -1090,8 +1173,61 @@ function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}, onFra
   return layer;
 }
 
+// Station frames are five-minute observations; label and age them as such.
+const STATION_DISPLAY_CONFIG = Object.freeze({ timeMode: 'past', fallbackStepMinutes: 5 });
+// Observed national radar products a station card may fall back to.
+const STATION_FALLBACK_LAYERS = Object.freeze(['reflectivity', 'rain_rate']);
+
+// Whether two availability results would render the same editor.
+function sameStationAvailability(a, b) {
+  if (!a || !b) return a === b;
+  if (a.publishing === null || b.publishing === null) return a.publishing === b.publishing;
+  return a.publishing.size === b.publishing.size && [...a.publishing].every((id) => b.publishing.has(id));
+}
+
+const COMPANION_INSTALL_URL = 'https://github.com/AshtonAU/bom-radar-card/blob/main/companion/README.md';
+
+function describeStationProductValue(value) {
+  const parsed = parseStationProductId(value);
+  const station = parsed ? getRadarStation(parsed.radarId) : null;
+  return station ? `${station.name} ${parsed.radiusKm} km` : normalizeStationProductValue(value);
+}
+
+function describeUnsupportedStationProduct(value) {
+  const parsed = parseStationProductId(value);
+  const station = parsed ? getRadarStation(parsed.radarId) : null;
+  if (station) return `BOM doesn't publish a ${parsed.radiusKm} km station product for ${station.name}.`;
+  return `${normalizeStationProductValue(value)} isn't one of BOM's standard station rain products (64, 128, 256 or 512 km).`;
+}
+
+const warnedStationProducts = new Set();
+
+function warnUnsupportedStationProduct(value) {
+  if (warnedStationProducts.has(value)) return;
+  warnedStationProducts.add(value);
+  console.warn(`BOM Radar Card: ${describeUnsupportedStationProduct(value)} Showing the national mosaic.`);
+}
+
 function getLayerFrameState(layer) {
   return typeof layer?.getBomFrameState === 'function' ? layer.getBomFrameState() : FRAME_READY;
+}
+
+const warnedRadarStations = new Set();
+
+function describeUnusableRadarStation(value) {
+  const retired = getRetiredRadarStation(value);
+  if (retired) {
+    const replacement = getRadarStation(retired.replacedBy);
+    return `BOM has retired the ${retired.name} radar${replacement ? ` (replaced by ${replacement.name})` : ''}.`;
+  }
+  return `Radar ID ${String(value).trim()} is not in BOM's current radar list.`;
+}
+
+function warnUnusableRadarStation(value) {
+  const key = String(value).trim();
+  if (warnedRadarStations.has(key)) return;
+  warnedRadarStations.add(key);
+  console.warn(`BOM Radar Card: ${describeUnusableRadarStation(value)} Opening at the configured centre or home location.`);
 }
 
 class RadarImageryUnavailableError extends Error {
@@ -1321,6 +1457,7 @@ class BomRadarCard extends HTMLElement {
     this._legendKeydownHandler = null;
     this._bomReferenceLayers = [];
     this._radarCoverageLayer = null;
+    this._radarRangeLayer = null;
     this._labelLayer = null;
     this._lastRadarDisplayZoom = null;
     this._pendingZoomRebuild = false;
@@ -1335,6 +1472,16 @@ class BomRadarCard extends HTMLElement {
     this._radarCommittedAt = null;
     this._radarFrameSyncQueued = false;
     this._controlsReady = false;
+    // Optional station imagery: which source is committed ('mosaic' or
+    // 'station') and why station imagery is not shown, if it is not.
+    this._committedSource = null;
+    this._stationScene = null;
+    this._stationTimer = null;
+    this._stationRetryTimer = null;
+    this._stationFresh = false;
+    this._stationProblem = null;
+    this._stationProblemLogged = null;
+    this._stationRefreshInFlight = null;
     this._resolvedBasemapStyle = null;
     this._lightning = null;
   }
@@ -1362,6 +1509,26 @@ class BomRadarCard extends HTMLElement {
     return this._config?.map_height || 300;
   }
 
+  _getStationProduct() {
+    return getStationProduct(this._config.station_product);
+  }
+
+  // Station mode centres any fallback mosaic on the configured product's radar.
+  _getSelectedRadarStation() {
+    const product = this._getStationProduct();
+    if (product) return getRadarStation(product.radarId);
+    const requested = parseStationProductId(this._config.station_product_unsupported);
+    return getRadarStation(this._config.radar_station) ?? (requested ? getRadarStation(requested.radarId) : null);
+  }
+
+  _getMapCenter() {
+    const station = this._getSelectedRadarStation();
+    return station ? [station.latitude, station.longitude] : [
+      this._config.center_latitude ?? this._hass?.config?.latitude ?? -33.87,
+      this._config.center_longitude ?? this._hass?.config?.longitude ?? 151.21,
+    ];
+  }
+
   _getHomeCoordinates() {
     const lat = this._config.marker_latitude ?? this._hass?.config?.latitude ?? this._config.center_latitude ?? -33.87;
     const lon = this._config.marker_longitude ?? this._hass?.config?.longitude ?? this._config.center_longitude ?? 151.21;
@@ -1382,6 +1549,15 @@ class BomRadarCard extends HTMLElement {
 
   setConfig(config) {
     if (!config) throw new Error('Invalid configuration');
+    const station = getRadarStation(config.radar_station);
+    // A retired or unknown site must not break a saved dashboard: the card
+    // opens at the configured centre or home, and the editor explains why.
+    if (hasRadarStationValue(config.radar_station) && !station) warnUnusableRadarStation(config.radar_station);
+    // A saved product BOM does not offer is kept as configured; the card shows
+    // the labelled national mosaic instead of another station or range.
+    const stationProductValue = normalizeStationProductValue(config.station_product);
+    const stationProduct = getStationProduct(stationProductValue);
+    if (stationProductValue && !stationProduct) warnUnsupportedStationProduct(stationProductValue);
     const startupPlayback = normalizeStartupPlayback(config.startup_playback);
     const resetPlayback = !this._hasConfig() || startupPlayback !== this._config.startup_playback;
     const basemapProvider = getBasemapProvider(config);
@@ -1392,6 +1568,10 @@ class BomRadarCard extends HTMLElement {
     const allowOverzoom = config.allow_overzoom === true;
     const maxDisplayZoom = getConfiguredMaxDisplayZoom({ allow_overzoom: allowOverzoom });
     this._config = {
+      radar_station: station?.id ?? null,
+      station_product: stationProduct?.id ?? null,
+      station_product_unsupported: stationProductValue && !stationProduct ? stationProductValue : null,
+      show_range_rings: config.show_range_rings === true,
       center_latitude: parseOptionalFiniteNumber(config.center_latitude),
       center_longitude: parseOptionalFiniteNumber(config.center_longitude),
       zoom_level: clampNumber(config.zoom_level, 7, MIN_MAP_ZOOM, maxDisplayZoom),
@@ -1566,8 +1746,7 @@ class BomRadarCard extends HTMLElement {
     const container = this.shadowRoot.getElementById('map');
     if (!container) return;
 
-    const lat = this._config.center_latitude ?? this._hass?.config?.latitude ?? -33.87;
-    const lon = this._config.center_longitude ?? this._hass?.config?.longitude ?? 151.21;
+    const [lat, lon] = this._getMapCenter();
     const basemapConfig = getBasemapConfig(this._config, this._hass);
     this._resolvedBasemapStyle = basemapConfig.style;
 
@@ -1600,7 +1779,7 @@ class BomRadarCard extends HTMLElement {
     if (this._config.show_recenter) {
       this._addRecenterControl(L);
     }
-    if (this._config.show_layer_switcher) {
+    if (this._showsLayerSwitcher()) {
       this._addLayerSwitcherControl(L);
     }
     if (this._config.show_legend_button) {
@@ -1623,11 +1802,17 @@ class BomRadarCard extends HTMLElement {
     // still finishes setting up so its unavailable state is visible and the
     // regular refresh can recover without a reload.
     const radarLoadToken = ++this._radarLoadToken;
-    try {
-      await this._loadRadarData(L, initToken, radarLoadToken);
-    } catch (error) {
-      if (!(error instanceof RadarImageryUnavailableError)) throw error;
-      console.warn('BOM Radar Card: Weather imagery unavailable at startup', error);
+    // With station imagery configured, a fresh station product is shown
+    // directly; the national mosaic loads only when it is needed.
+    const stationShown = this._getStationProduct() ? await this._refreshStationForStartup() : false;
+    if (!this._isCurrentInit(initToken) || !this._map) return;
+    if (!stationShown) {
+      try {
+        await this._loadRadarData(L, initToken, radarLoadToken);
+      } catch (error) {
+        if (!(error instanceof RadarImageryUnavailableError)) throw error;
+        console.warn('BOM Radar Card: Weather imagery unavailable at startup', error);
+      }
     }
     if (!this._isCurrentInit(initToken) || !this._map) return;
 
@@ -1672,7 +1857,10 @@ class BomRadarCard extends HTMLElement {
     if (this._playing) this._startAnimation();
 
     // Auto-refresh every 5 minutes
-    this._updateTimer = setInterval(() => this._refreshData(), 300000);
+    this._updateTimer = setInterval(() => this._scheduledRefresh(), 300000);
+    if (this._getStationProduct()) {
+      this._stationTimer = setInterval(() => this._refreshStation(), STATION_POLL_MS);
+    }
 
     // Pause animation during map interaction
     this._map.on('movestart', () => {
@@ -1694,6 +1882,7 @@ class BomRadarCard extends HTMLElement {
       this._autoHideControls?.release('zoom');
       const nextZoom = this._map?.getZoom();
       const previousZoom = this._previousDisplayZoom ?? nextZoom;
+      this._syncRadarRangeRings();
       const shouldRebuild = this._shouldRebuildRadarOnZoom(previousZoom, nextZoom);
       this._lastRadarDisplayZoom = nextZoom;
       this._previousDisplayZoom = null;
@@ -1833,6 +2022,47 @@ class BomRadarCard extends HTMLElement {
     }
   }
 
+  _syncRadarRangeRings(L = this._L) {
+    if (!this._map || !L) return;
+    if (this._radarRangeLayer) {
+      this._map.removeLayer(this._radarRangeLayer);
+      this._radarRangeLayer = null;
+    }
+    const station = this._getSelectedRadarStation();
+    // The selected site is marked on radar products, labelled so the centred
+    // imagery is not mistaken for that radar's own station product.
+    if (!station || !supportsRadarRangeRings(this._getDisplayedRadarLayerKey())) return;
+    const distances = this._config.show_range_rings ? getRangeRingDistances(this._map.getZoom()) : [];
+
+    // A dedicated pane keeps distance guides above reference tiles but below
+    // the home/lightning markers. They never intercept map gestures.
+    const pane = this._map.getPane(RADAR_RANGE_PANE) || this._map.createPane(RADAR_RANGE_PANE);
+    pane.style.zIndex = '450';
+    pane.style.pointerEvents = 'none';
+    const group = L.layerGroup();
+    const center = [station.latitude, station.longitude];
+    const color = isDarkBasemapStyle(this._config.basemap_provider, this._resolvedBasemapStyle) ? '#e2e8f0' : '#475569';
+    for (const km of distances) {
+      L.circle(center, {
+        radius: km * 1000, pane: RADAR_RANGE_PANE, className: 'bom-range-ring',
+        color, weight: 1, opacity: 0.8, fill: false, interactive: false,
+      }).addTo(group);
+      L.marker(getRangeRingLabelPosition(station, km), {
+        pane: RADAR_RANGE_PANE, interactive: false, keyboard: false, zIndexOffset: 1000,
+        icon: L.divIcon({ className: 'bom-range-label', html: `${km} km`, iconSize: [52, 20], iconAnchor: [26, 10] }),
+      }).addTo(group);
+    }
+    L.marker(center, {
+      pane: RADAR_RANGE_PANE, interactive: false, keyboard: false, zIndexOffset: 1000,
+      icon: L.divIcon({
+        className: 'bom-radar-station',
+        html: `<span>${escapeHtml(station.name)} · national mosaic</span>`,
+        iconSize: [12, 12], iconAnchor: [6, 6],
+      }),
+    }).addTo(group);
+    this._radarRangeLayer = group.addTo(this._map);
+  }
+
   _syncReferenceLayerOrder() {
     this._bomReferenceLayers.forEach((layer) => {
       if (this._map?.hasLayer(layer)) {
@@ -1851,13 +2081,15 @@ class BomRadarCard extends HTMLElement {
       const button = L.DomUtil.create('button', 'bom-recenter-button', container);
       button.type = 'button';
       button.innerHTML = ICON_RECENTER;
-      button.title = this._config.lock_map ? 'Recenter to starting location' : 'Recenter to home location';
+      const station = this._getSelectedRadarStation();
+      button.title = station ? `Recenter to ${station.name}`
+        : this._config.lock_map ? 'Recenter to starting location' : 'Recenter to home location';
       button.setAttribute('aria-label', button.title);
 
       L.DomEvent.disableClickPropagation(container);
       L.DomEvent.disableScrollPropagation(container);
       L.DomEvent.on(button, 'click', () => {
-        const center = this._config.lock_map
+        const center = station ? this._getMapCenter() : this._config.lock_map
           ? this._map?.options.center : this._getHomeCoordinates();
         if (center) this._map?.panTo(center, { animate: true });
       });
@@ -1971,7 +2203,27 @@ class BomRadarCard extends HTMLElement {
   _getDisplayedRadarLayerKey() {
     return hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
       ? this._committedRadarLayerKey
-      : this._config.layer;
+      : this._getMosaicLayerKey();
+  }
+
+  _isStationConfigured() {
+    return Boolean(this._config.station_product || this._config.station_product_unsupported);
+  }
+
+  // The national product the mosaic shows. A station card falls back to BOM's
+  // observed national radar, labelled as such, whatever layer is saved for the
+  // national map: rain rate if that is the saved layer, otherwise
+  // reflectivity. The saved layer itself is never changed, so it applies again
+  // when the card returns to the national map.
+  _getMosaicLayerKey() {
+    if (!this._isStationConfigured()) return this._config.layer;
+    return STATION_FALLBACK_LAYERS.includes(this._config.layer) ? this._config.layer : 'reflectivity';
+  }
+
+  // Station cards only ever fall back to observed radar, so they offer no
+  // layer picker; the colour key stays available.
+  _showsLayerSwitcher() {
+    return this._config.show_layer_switcher && !this._isStationConfigured();
   }
 
   _addLegendControl(L) {
@@ -2058,11 +2310,12 @@ class BomRadarCard extends HTMLElement {
       this._syncLayerBadgeVisibility();
       return;
     }
+    const layerSwitcher = this._showsLayerSwitcher();
     toolbar.hidden = !(this._config.show_zoom || this._config.show_recenter ||
-      this._config.show_layer_switcher || (this._legendControl && !this._legendControl.button.hidden));
+      layerSwitcher || (this._legendControl && !this._legendControl.button.hidden));
     const content = this.shadowRoot.querySelector('.card-content');
     const controls = (this._config.show_zoom ? 2 : 0) + (this._config.show_recenter ? 1 : 0) +
-      (this._config.show_layer_switcher ? 1 : 0) + (this._legendControl && !this._legendControl.button.hidden ? 1 : 0);
+      (layerSwitcher ? 1 : 0) + (this._legendControl && !this._legendControl.button.hidden ? 1 : 0);
     const size = window.matchMedia?.('(pointer: coarse)').matches ? 44 : 36;
     const bounds = content.getBoundingClientRect();
     const { top, bottom } = bounds;
@@ -2161,6 +2414,18 @@ class BomRadarCard extends HTMLElement {
 
     content.querySelector('.layer-badge')?.remove();
     const previousLegend = content.querySelector('.legend-card');
+
+    if (this._committedSource === 'station') {
+      // Station artwork carries its own range rings and BOM credit; the map
+      // legend and controls describe the mosaic and are hidden.
+      const product = this._getStationProduct();
+      previousLegend?.remove();
+      content.classList.remove('has-top-legend');
+      this._syncMapToolbar();
+      map.insertAdjacentHTML('beforebegin', `<div class="layer-badge station-badge">${escapeHtml(`${product.label} · station radar`)}</div>`);
+      this._syncLayerBadgeVisibility();
+      return;
+    }
 
     const displayedLayerKey = this._getDisplayedRadarLayerKey();
     this._syncLegendControl();
@@ -2289,6 +2554,7 @@ class BomRadarCard extends HTMLElement {
         this._renderTopOverlays();
         this._syncLayerSwitcherState();
         this._syncRadarCoverageLayer();
+        this._syncRadarRangeRings();
         this._buildTimeline();
         this._updateTimeLabel();
       }
@@ -2301,13 +2567,14 @@ class BomRadarCard extends HTMLElement {
     initToken = this._initToken,
     radarLoadToken = ++this._radarLoadToken,
   ) {
-    const layerKey = this._config.layer;
-    const layerConfig = getBomLayerConfig(this._config.layer) || BOM_LAYERS.reflectivity;
+    const layerKey = this._getMosaicLayerKey();
+    const layerConfig = getBomLayerConfig(layerKey) || BOM_LAYERS.reflectivity;
     const isCurrent = () => (
       this._isCurrentInit(initToken) &&
       this._radarLoadToken === radarLoadToken &&
       this._map &&
-      this._config.layer === layerKey
+      this._getMosaicLayerKey() === layerKey &&
+      !(this._committedSource === 'station' && this._stationFresh)
     );
     const timestamps = await getLayerTimestamps(layerConfig, this._config.frame_count, isCurrent);
 
@@ -2349,11 +2616,38 @@ class BomRadarCard extends HTMLElement {
   // Add a complete frame set behind the committed one. Every frame starts
   // hidden; nothing visible changes until `_commitRadarFrames`.
   async _prepareRadarFrames(L, layerConfig, timestamps, preferredFrame, layerKey, isCurrent, kind = 'load') {
-    // A newer load or rebuild supersedes an older one of the same kind.
+    return this._prepareFrameSet({
+      kind,
+      source: 'mosaic',
+      layerKey,
+      timestamps,
+      preferredFrame,
+      isCurrent,
+      // A hidden card (zero-size map) has no view to misrepresent and may need
+      // no tiles at all; its frames load normally once it becomes visible.
+      readyWhenHidden: true,
+      createLayer: (index, onFrameStateChange) => createBomTileLayer(
+        L, layerConfig.id, layerConfig.tileMatrixSet, timestamps[index], {
+          opacity: 0,
+          maxZoom: this._config.max_display_zoom,
+          maxNativeZoom: MAX_BOM_NATIVE_ZOOM,
+          minZoom: MIN_MAP_ZOOM,
+        }, onFrameStateChange,
+      ),
+      attachLayer: (layer) => layer.addTo(this._map),
+      afterCreate: () => this._syncReferenceLayerOrder(),
+    });
+  }
+
+  async _prepareFrameSet({
+    kind, source, layerKey, timestamps, preferredFrame, isCurrent,
+    createLayer, attachLayer = () => {}, afterCreate = () => {}, readyWhenHidden = false,
+  }) {
+    // A newer load, rebuild or station update supersedes an older one of the same kind.
     this._cancelPendingRadarFrames(kind);
     const preferred = Math.max(0, Math.min(preferredFrame, timestamps.length - 1));
     const layers = new Array(timestamps.length);
-    const batch = { kind, layers, timestamps, layerKey, waiter: null };
+    const batch = { kind, source, layers, timestamps, layerKey, waiter: null };
     const onFrameStateChange = (layer) => {
       batch.waiter?.evaluate();
       this._handleCommittedFrameStateChange(layer);
@@ -2363,15 +2657,10 @@ class BomRadarCard extends HTMLElement {
       // Request the frame that will be shown first ahead of the others.
       const order = [preferred, ...timestamps.keys()].filter((index, position, all) => all.indexOf(index) === position);
       for (const index of order) {
-        layers[index] = createBomTileLayer(L, layerConfig.id, layerConfig.tileMatrixSet, timestamps[index], {
-          opacity: 0,
-          maxZoom: this._config.max_display_zoom,
-          maxNativeZoom: MAX_BOM_NATIVE_ZOOM,
-          minZoom: MIN_MAP_ZOOM,
-        }, onFrameStateChange);
-        layers[index].addTo(this._map);
+        layers[index] = createLayer(index, onFrameStateChange);
+        attachLayer(layers[index]);
       }
-      this._syncReferenceLayerOrder();
+      afterCreate();
     } catch (error) {
       this._removeRadarLayers(layers);
       throw error;
@@ -2379,9 +2668,8 @@ class BomRadarCard extends HTMLElement {
 
     batch.waiter = createFrameCommitWaiter({
       preferredIndex: preferred,
-      // A hidden card (zero-size map) has no view to misrepresent and may need
-      // no tiles at all; its frames load normally once it becomes visible.
-      getStates: () => (this._mapHasVisibleArea() ? layers.map(getLayerFrameState) : layers.map(() => FRAME_READY)),
+      getStates: () => (readyWhenHidden && !this._mapHasVisibleArea()
+        ? layers.map(() => FRAME_READY) : layers.map(getLayerFrameState)),
     });
     this._pendingRadarBatches.add(batch);
     batch.waiter.evaluate();
@@ -2406,14 +2694,17 @@ class BomRadarCard extends HTMLElement {
     this._timestamps = batch.timestamps;
     this._currentFrame = frameIndex;
     this._committedRadarLayerKey = batch.layerKey;
+    this._committedSource = batch.source;
+    this._syncStationScene();
     this._removeRadarLayers(previousLayers);
     this._radarUpdateFailed = false;
     this._radarCommittedAt = Date.now();
 
     // A zoom rebuild re-renders the displayed product; product-dependent
     // overlays only change when a load commits (possibly another product).
-    if (batch.kind === 'load') {
+    if (batch.kind !== 'rebuild') {
       this._syncRadarCoverageLayer();
+      this._syncRadarRangeRings();
       this._renderTopOverlays();
       this._syncLayerSwitcherState();
     }
@@ -2426,8 +2717,280 @@ class BomRadarCard extends HTMLElement {
 
   _removeRadarLayers(layers) {
     layers.forEach((layer) => {
-      if (layer && this._map?.hasLayer(layer)) this._map.removeLayer(layer);
+      if (typeof layer?.dispose === 'function') layer.dispose();
+      else if (layer && this._map?.hasLayer(layer)) this._map.removeLayer(layer);
     });
+  }
+
+  _scheduledRefresh() {
+    // Current station imagery is refreshed by its own poll; the mosaic is
+    // prepared only when the station falls back.
+    if (this._committedSource === 'station') return undefined;
+    return this._refreshData();
+  }
+
+  _ensureStationScene(product) {
+    const content = this.shadowRoot.querySelector('.card-content');
+    if (!content) return Promise.reject(new Error('Card is not rendered'));
+    if (this._stationScene && this._stationScene.productId !== product.id) {
+      this._stationScene.loaders.forEach((loader) => loader.dispose());
+      this._stationScene.root.remove();
+      this._stationScene = null;
+    }
+    if (!this._stationScene || !content.contains(this._stationScene.root)) {
+      const root = document.createElement('div');
+      root.className = 'station-scene';
+      root.hidden = true;
+      root.setAttribute('role', 'img');
+      root.setAttribute('aria-label', `${product.label} BOM radar station imagery`);
+      const viewport = document.createElement('div');
+      viewport.className = 'station-viewport';
+      const box = document.createElement('div');
+      box.className = 'station-box';
+      viewport.appendChild(box);
+      root.appendChild(viewport);
+      const statics = {};
+      const addStatic = (name) => {
+        const image = document.createElement('img');
+        image.className = `station-layer station-${name}`;
+        image.alt = '';
+        box.appendChild(image);
+        statics[name] = image;
+      };
+      STATION_IMAGE_LAYERS_BELOW.forEach(addStatic);
+      const frames = document.createElement('div');
+      frames.className = 'station-frames';
+      box.appendChild(frames);
+      STATION_IMAGE_LAYERS_ABOVE.forEach(addStatic);
+      content.appendChild(root);
+      this._stationScene = { productId: product.id, root, frames, statics, loaders: [], ready: null };
+    }
+    const scene = this._stationScene;
+    if (!scene.ready) {
+      scene.loaders.forEach((loader) => loader.dispose());
+      scene.loaders = Object.entries(scene.statics).map(([name, image]) => {
+        const loader = loadStationImage(
+          this._hass, getStationApiPath(product, `layers/${name}.png`), image, product.size, STATION_MIN_OVERLAY_SIZE,
+        );
+        // Draw a slightly short overlay unscaled from the top-left, as BOM does.
+        loader.ready.then(({ width, height }) => {
+          image.style.width = `${(width / product.size) * 100}%`;
+          image.style.height = `${(height / product.size) * 100}%`;
+        }, () => {});
+        return loader;
+      });
+      // Each request has its own deadline; this also bounds decoding. A
+      // stage that fails or times out is started afresh by the next attempt.
+      const ready = withStationDeadline(
+        Promise.all(scene.loaders.map((loader) => loader.ready)),
+        STATION_IMAGE_TIMEOUT_MS, `${product.id} station overlays`,
+      );
+      scene.ready = ready.catch((error) => {
+        if (scene.ready === ready || this._stationScene === scene) scene.ready = null;
+        throw error;
+      });
+    }
+    return scene.ready;
+  }
+
+  _createStationFrameLayer(product, frame, onFrameStateChange) {
+    const image = document.createElement('img');
+    image.className = 'station-frame';
+    image.alt = '';
+    image.style.opacity = '0';
+    this._stationScene.frames.appendChild(image);
+    const loader = loadStationImage(this._hass, getStationApiPath(product, `frames/${frame.id}.png`), image, product.size);
+    let state = FRAME_PENDING;
+    const layer = {
+      stationFrame: frame,
+      getBomFrameState: () => state,
+      // Station artwork is shown at full strength, as BOM renders it.
+      setOpacity(opacity) {
+        image.style.opacity = opacity > 0 ? '1' : '0';
+        return layer;
+      },
+      dispose() {
+        loader.dispose();
+        image.remove();
+      },
+    };
+    loader.ready.then(() => {
+      state = FRAME_READY;
+      onFrameStateChange(layer);
+    }, () => {
+      state = FRAME_FAILED;
+      onFrameStateChange(layer);
+    });
+    return layer;
+  }
+
+  _syncStationScene() {
+    const showing = this._committedSource === 'station';
+    this.shadowRoot.querySelector('.card-content')?.classList.toggle('is-station', showing);
+    if (this._stationScene) this._stationScene.root.hidden = !showing;
+  }
+
+  _scheduleStationRetry(delay) {
+    if (this._stationRetryTimer) return;
+    this._stationRetryTimer = setTimeout(() => {
+      this._stationRetryTimer = null;
+      this._refreshStation();
+    }, delay);
+  }
+
+  _refreshStation() {
+    const product = this._getStationProduct();
+    if (!product || !this._map || !this._hass) return Promise.resolve(false);
+    // Overlapping polls share one attempt. Every stage of an attempt has a
+    // deadline, so a request that never settles cannot hold later polls back.
+    if (!this._stationRefreshInFlight) {
+      const attempt = this._refreshStationOnce(product).catch((error) => {
+        console.warn(`BOM Radar Card: ${product.id} station refresh failed`, error);
+        return false;
+      }).finally(() => {
+        if (this._stationRefreshInFlight === attempt) this._stationRefreshInFlight = null;
+      });
+      this._stationRefreshInFlight = attempt;
+    }
+    return this._stationRefreshInFlight;
+  }
+
+  // Startup shows station imagery directly when it is ready soon. Otherwise
+  // the card continues with the labelled mosaic and its timers, and the
+  // station attempt still switches the card over if it succeeds later.
+  _refreshStationForStartup() {
+    return new Promise((resolve) => {
+      let timer = setTimeout(() => {
+        timer = null;
+        if (!this._stationProblem && this._committedSource !== 'station') this._stationProblem = 'pending';
+        resolve(false);
+      }, STATION_STARTUP_WAIT_MS);
+      const finish = (shown) => {
+        if (timer === null) return;
+        clearTimeout(timer);
+        timer = null;
+        resolve(shown);
+      };
+      this._refreshStation().then(finish, () => finish(false));
+    });
+  }
+
+  _logStationProblem(product, error) {
+    if (this._stationProblemLogged === this._stationProblem) return;
+    console.warn({
+      missing: `BOM Radar Card: ${product.id} station imagery needs the BOM Radar Station integration; showing the national mosaic.`,
+      outdated: `BOM Radar Card: the installed BOM Radar Station integration does not offer ${product.id}; update it. Showing the national mosaic.`,
+      unsupported: `BOM Radar Card: the BOM Radar Station integration does not offer ${product.id}; showing the national mosaic.`,
+    }[this._stationProblem] ?? `BOM Radar Card: ${product.id} station imagery is unavailable; showing the national mosaic.`, error);
+  }
+
+  async _refreshStationOnce(product) {
+    const initToken = this._initToken;
+    const current = () => this._isCurrentInit(initToken) && Boolean(this._map);
+    let manifest = null;
+    let problem = null;
+    try {
+      // A reply after the deadline is ignored; the next poll asks again.
+      manifest = parseStationManifest(await withStationDeadline(
+        this._hass.callApi('GET', `bom_radar_station/${product.id}/manifest`),
+        STATION_MANIFEST_TIMEOUT_MS, `${product.id} station manifest`,
+      ), product);
+      problem = isStationManifestFresh(manifest) ? null : manifest.status === 'loading' ? 'loading' : 'stale';
+    } catch (error) {
+      if (!current()) return false;
+      problem = classifyStationError(error, this._hass);
+      this._stationProblem = problem;
+      this._logStationProblem(product, error);
+    }
+    if (!current()) return false;
+    // A fresh manifest is not yet station imagery on screen: the fallback
+    // label stays until a fresh frame decodes and the station is committed.
+    if (problem) this._stationProblem = problem;
+    this._stationProblemLogged = problem;
+    this._stationFresh = problem === null;
+    // The integration fetches a product the first time a card asks for it.
+    if (problem === 'loading') this._scheduleStationRetry(STATION_LOADING_RETRY_MS);
+
+    if (this._stationFresh) {
+      const frames = manifest.frames.slice(-this._config.frame_count);
+      const timestamps = frames.map((frame) => frame.time);
+      if (this._committedSource === 'station' && timestamps.join() === this._timestamps.join()) {
+        this._syncRadarStatus();
+        return true;
+      }
+      const layerKey = `station:${product.id}`;
+      let preferred = this._playOnce ? 0 : timestamps.length - 1;
+      const resume = this._resumeFrame || (this._playOnce ? this._getPlaybackFrame() : null);
+      if (resume?.layer === layerKey) {
+        const matched = timestamps.indexOf(resume.timestamp);
+        preferred = matched >= 0 ? matched : Math.min(resume.index, timestamps.length - 1);
+      }
+      const isCurrent = () => current() && this._stationFresh;
+      try {
+        await this._ensureStationScene(product);
+        if (!current()) return false;
+        // Wait on the newest frame: station mode needs a fresh frame decoded.
+        const result = await this._prepareFrameSet({
+          kind: 'station',
+          source: 'station',
+          layerKey,
+          timestamps,
+          preferredFrame: timestamps.length - 1,
+          isCurrent,
+          createLayer: (index, onFrameStateChange) => this._createStationFrameLayer(product, frames[index], onFrameStateChange),
+        });
+        if (result.status === 'cancelled') return false;
+        // Only a fresh decoded frame may (re)establish station mode.
+        if (result.status === 'ready' && Date.now() - Date.parse(timestamps[result.index]) <= STATION_STALE_MS) {
+          let display = getLayerFrameState(result.batch.layers[preferred]) === FRAME_READY ? preferred : result.index;
+          // A one-shot sequence plays every frame once from the start, so it
+          // waits (within the frame deadline) for the older frames as well,
+          // even when the newest one decoded first.
+          if (this._playOnce) {
+            const settled = await this._settleFrameSet(result.batch, preferred, isCurrent);
+            if (settled === null) return false;
+            display = settled;
+          }
+          this._stationProblem = null;
+          this._commitRadarFrames(result.batch, display);
+          this._resumeFrame = null;
+          return true;
+        }
+        if (result.status === 'ready') this._removeRadarLayers(result.batch.layers);
+      } catch (error) {
+        if (!current()) return false;
+        console.warn(`BOM Radar Card: ${product.id} station imagery failed to load`, error);
+      }
+      this._stationProblem = 'unavailable';
+      this._stationFresh = false;
+    }
+
+    // Station imagery is not usable. Keep its last frame on screen while the
+    // national mosaic is prepared; return to the station only after a fresh
+    // station frame decodes.
+    if (this._committedSource === 'station') {
+      await this._refreshData();
+      if (current() && this._committedSource === 'station') this._markRadarUpdateFailed();
+    }
+    if (current()) this._syncRadarStatus();
+    return false;
+  }
+
+  // Wait until every frame of a prepared set has loaded or failed (bounded by
+  // the frame deadline). Returns the frame to show, or null if superseded.
+  async _settleFrameSet(batch, preferredIndex, isCurrent) {
+    const states = () => batch.layers.map(getLayerFrameState);
+    if (!states().includes(FRAME_PENDING)) return findNearestReadyFrame(states(), preferredIndex);
+    batch.waiter = createFrameCommitWaiter({ preferredIndex, getStates: states, waitForAll: true });
+    this._pendingRadarBatches.add(batch);
+    batch.waiter.evaluate();
+    const outcome = await batch.waiter.promise;
+    this._pendingRadarBatches.delete(batch);
+    if (outcome.status !== 'ready' || !isCurrent()) {
+      this._removeRadarLayers(batch.layers);
+      return null;
+    }
+    return outcome.index;
   }
 
   _cancelPendingRadarFrames(kind = null) {
@@ -2490,8 +3053,13 @@ class BomRadarCard extends HTMLElement {
     this._syncRadarStatus();
   }
 
+  _getDisplayedLayerConfig() {
+    if (this._committedSource === 'station') return STATION_DISPLAY_CONFIG;
+    return getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
+  }
+
   _isDisplayingObservations() {
-    const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
+    const layerConfig = this._getDisplayedLayerConfig();
     return (layerConfig.timeMode || 'past') === 'past' && (layerConfig.fallbackStepMinutes || 5) < 1440;
   }
 
@@ -2500,6 +3068,8 @@ class BomRadarCard extends HTMLElement {
     const states = this._getFrameStates();
     if (states.every((state) => state === FRAME_FAILED)) return 'unavailable';
     if (this._radarUpdateFailed) return 'stale';
+    if (this._committedSource !== 'station' &&
+      ((this._getStationProduct() && this._stationProblem) || this._config.station_product_unsupported)) return 'fallback';
     // A refresh can commit while its newest observation failed (for example
     // when older frames are still cached offline); the data is then not current.
     return this._isDisplayingObservations() && states.at(-1) === FRAME_FAILED ? 'stale' : 'ready';
@@ -2537,10 +3107,38 @@ class BomRadarCard extends HTMLElement {
       element.title = 'No usable BOM imagery has loaded for this view. The card retries with each refresh.';
       return;
     }
+    if (status === 'fallback') {
+      const [text, title] = this._describeStationFallback();
+      element.textContent = `${text} · national mosaic`;
+      element.title = `${title} Showing BOM's national radar mosaic.`;
+      return;
+    }
     const age = this._getRadarDataAgeMs();
     element.textContent = age === null ? 'Not updated'
       : this._isDisplayingObservations() ? `Not updated · ${formatDataAge(age)} old` : `Not updated for ${formatDataAge(age)}`;
     element.title = 'The latest refresh did not load. Showing the last complete imagery; the card retries with each refresh.';
+  }
+
+  _describeStationFallback() {
+    const unsupported = this._config.station_product_unsupported;
+    if (unsupported) return [`${describeStationProductValue(unsupported)} not offered`, describeUnsupportedStationProduct(unsupported)];
+    const { label } = this._getStationProduct();
+    switch (this._stationProblem) {
+      case 'missing':
+        return ['Station integration not found',
+          `${label} station imagery needs the BOM Radar Station integration on this Home Assistant server.`];
+      case 'outdated':
+        return ['Update station integration',
+          `The BOM Radar Station integration on this server does not offer ${label}. Update it to show this station.`];
+      case 'unsupported':
+        return [`${label} not offered`, `The BOM Radar Station integration does not offer ${label}.`];
+      case 'loading':
+        return [`Loading ${label}`, `The BOM Radar Station integration is fetching ${label} for the first time.`];
+      case 'pending':
+        return [`Waiting for ${label}`, `${label} station imagery is taking longer than usual to load. The card switches to it once a fresh frame loads.`];
+      default:
+        return [`${label} unavailable`, `${label} station imagery is not current. The card returns to it once a fresh frame loads.`];
+    }
   }
 
   _shouldRebuildRadarOnZoom(previousZoom, nextZoom) {
@@ -2554,7 +3152,7 @@ class BomRadarCard extends HTMLElement {
   // rebuild never supersedes a pending product switch or refresh: it commits
   // only if the visible frames are still the ones it started from.
   async _rebuildRadarLayers() {
-    if (!this._L || !this._map || !this._timestamps.length) return;
+    if (!this._L || !this._map || !this._timestamps.length || this._committedSource === 'station') return;
     const initToken = this._initToken;
     const rebuildToken = ++this._radarRebuildToken;
     const sourceLayers = this._radarLayers;
@@ -2580,7 +3178,7 @@ class BomRadarCard extends HTMLElement {
     if (!this._L || !this._map) return;
     const refreshToken = this._initToken;
     const radarLoadToken = ++this._radarLoadToken;
-    const refreshLayer = this._config.layer;
+    const refreshLayer = this._getMosaicLayerKey();
 
     // The committed frames keep playing while the replacement is prepared.
     try {
@@ -2595,7 +3193,7 @@ class BomRadarCard extends HTMLElement {
         this._radarLoadToken === radarLoadToken &&
         this._map &&
         this._timestamps.length &&
-        this._config.layer === refreshLayer
+        this._getMosaicLayerKey() === refreshLayer
       ) {
         this._startAnimation();
       }
@@ -2679,7 +3277,7 @@ class BomRadarCard extends HTMLElement {
   _updateTimeline() {
     const timeline = this.shadowRoot.getElementById('timeline');
     if (!timeline) return;
-    const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
+    const layerConfig = this._getDisplayedLayerConfig();
     const states = this._getFrameStates();
     // Rebuilt timelines may briefly hold a different count of dots; only
     // dots backed by a committed frame are described.
@@ -2702,7 +3300,7 @@ class BomRadarCard extends HTMLElement {
     const label = this.shadowRoot.getElementById('time-label');
     if (!label || !this._timestamps[this._currentFrame]) return;
 
-    const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
+    const layerConfig = this._getDisplayedLayerConfig();
     label.textContent = formatLayerTimestamp(layerConfig, this._timestamps[this._currentFrame]);
     // Keep a visible data age current while it is shown.
     if (this.shadowRoot.querySelector('.radar-status')) this._syncRadarStatus();
@@ -2770,6 +3368,22 @@ class BomRadarCard extends HTMLElement {
       clearInterval(this._updateTimer);
       this._updateTimer = null;
     }
+    if (this._stationTimer) {
+      clearInterval(this._stationTimer);
+      this._stationTimer = null;
+    }
+    if (this._stationRetryTimer) {
+      clearTimeout(this._stationRetryTimer);
+      this._stationRetryTimer = null;
+    }
+    // Release station images (object URLs) along with their elements.
+    this._radarLayers.forEach((layer) => layer?.dispose?.());
+    this._stationScene?.loaders.forEach((loader) => loader.dispose());
+    this._stationScene?.root.remove();
+    this._stationScene = null;
+    this._stationFresh = false;
+    this._stationProblem = null;
+    this._stationRefreshInFlight = null;
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
@@ -2803,6 +3417,7 @@ class BomRadarCard extends HTMLElement {
     this._layerSwitcher = null;
     this._bomReferenceLayers = [];
     this._radarCoverageLayer = null;
+    this._radarRangeLayer = null;
     this._labelLayer = null;
     this._radarLayers = [];
     this._committedRadarLayerKey = null;
@@ -2812,6 +3427,7 @@ class BomRadarCard extends HTMLElement {
     this._radarUpdateFailed = false;
     this._radarCommittedAt = null;
     this._controlsReady = false;
+    this._committedSource = null;
   }
 
   disconnectedCallback() {
@@ -2841,15 +3457,20 @@ class BomRadarCardEditor extends HTMLElement {
   disconnectedCallback() {
     this._stopObservingTheme?.();
     this._stopObservingTheme = null;
+    clearTimeout(this._stationStatusRetry);
+    this._stationStatusRetry = null;
   }
 
   set hass(hass) {
     const wasLoaded = this._blitzLoaded;
+    const hadStationIntegration = this._stationIntegrationLoaded;
     this._hass = hass;
     syncUiTheme(this, hass);
     this._blitzLoaded = isBlitzortungLoaded(hass);
-    if (this._config && this._blitzLoaded !== wasLoaded) {
-      this._render();
+    this._stationIntegrationLoaded = hass?.config?.components?.includes('bom_radar_station') === true;
+    if (this._config && (this._blitzLoaded !== wasLoaded || this._stationIntegrationLoaded !== hadStationIntegration)) {
+      if (this._stationPickerOpen) this._renderPending = true;
+      else this._render();
     }
   }
 
@@ -2926,13 +3547,34 @@ class BomRadarCardEditor extends HTMLElement {
         .row[hidden] { display:none; }
         .row-inline { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
         label,.field-label { display:block; margin:0 0 6px; color:var(--editor-text); font-size:13px; font-weight:500; }
-        select,input[type="number"],input[type="password"] { width:100%; min-width:0; min-height:44px; padding:10px 12px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); color:var(--editor-text); font:inherit; font-size:14px; }
+        select,input[type="number"],input[type="password"],input[type="text"] { width:100%; min-width:0; min-height:44px; padding:10px 12px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); color:var(--editor-text); font:inherit; font-size:14px; }
         select { padding-right:28px; text-overflow:ellipsis; }
         input[type="number"] { font-variant-numeric:tabular-nums; }
         input::placeholder { color:var(--editor-muted); opacity:1; }
         input:disabled { opacity:.6; }
         input[type="color"] { width:100%; height:44px; padding:5px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); cursor:pointer; }
         select:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid var(--editor-accent); outline-offset:3px; }
+        .radar-view { min-width:0; margin:0 0 16px; padding:0; border:0; }
+        .radar-view legend { padding:0; }
+        .segmented { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:3px; border:1px solid var(--editor-border); border-radius:10px; background:var(--editor-field); }
+        .segment { position:relative; display:flex; align-items:center; justify-content:center; min-height:40px; margin:0; padding:6px 10px; border-radius:7px; color:var(--editor-muted); font-size:14px; font-weight:500; text-align:center; cursor:pointer; }
+        .segment input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+        .segment:has(input:checked) { background:var(--bom-surface); color:var(--editor-text); box-shadow:0 1px 3px #0003; }
+        .segment:has(input:focus-visible) { outline:2px solid var(--editor-accent); outline-offset:2px; }
+        .station-row { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
+        .station-row.has-range { grid-template-columns:minmax(0,1fr) 8.5rem; }
+        .station-row .row { margin-bottom:0; }
+        .combobox { position:relative; }
+        .combobox input { padding-right:32px; text-overflow:ellipsis; }
+        .combobox::after { content:''; position:absolute; right:14px; top:50%; width:6px; height:6px; margin-top:-5px; border-right:1.5px solid var(--editor-muted); border-bottom:1.5px solid var(--editor-muted); transform:rotate(45deg); pointer-events:none; }
+        .station-options { position:absolute; z-index:5; left:0; right:0; top:calc(100% + 4px); max-height:min(320px,55vh); overflow:auto; overscroll-behavior:contain; padding:4px; border:1px solid var(--editor-border); border-radius:8px; background:var(--bom-surface); box-shadow:0 8px 24px #0003; }
+        .station-options[hidden] { display:none; }
+        .station-option { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:40px; padding:8px 10px; border-radius:6px; cursor:pointer; }
+        .station-option.is-active { background:var(--bom-hover); }
+        .station-option[aria-selected="true"] .option-name { font-weight:600; }
+        .option-name { min-width:0; overflow-wrap:anywhere; }
+        .option-meta { flex:none; color:var(--editor-muted); font-size:12px; white-space:nowrap; }
+        .station-empty { padding:10px; color:var(--editor-muted); font-size:13px; }
         .toggle-row { position:relative; display:flex; align-items:center; justify-content:space-between; min-height:44px; gap:20px; margin:0; padding:8px 0; cursor:pointer; font-weight:400; }
         .toggle-label { min-width:0; color:var(--editor-text); font-size:14px; line-height:1.45; }
         .toggle { position:relative; display:block; width:40px; height:24px; flex:none; }
@@ -2944,13 +3586,14 @@ class BomRadarCardEditor extends HTMLElement {
         .toggle input:checked+.toggle-slider::before { transform:translateX(16px); background:var(--editor-switch-on-thumb); }
         .help-text { margin:6px 0 12px; color:var(--editor-muted); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
         .help-text:last-child { margin-bottom:0; }
+        .editor-warning { padding:8px 10px; border-left:3px solid var(--warning-color, #e59b0c); border-radius:4px; background:color-mix(in srgb, var(--warning-color, #e59b0c) 10%, transparent); color:var(--editor-text); }
         .help-text a { color:var(--editor-link); text-underline-offset:2px; }
         .layer-list { max-height:360px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; padding:2px 8px 2px 4px; border:1px solid var(--editor-border); border-radius:8px; }
         .layer-group-title { margin:16px 0 4px; padding:0 0 5px; border-bottom:1px solid var(--editor-border); color:var(--editor-muted); font-size:12px; font-weight:600; line-height:1.5; }
         .layer-group-title:first-child { margin-top:8px; }
         @container (max-width:340px) {
           .row-inline { grid-template-columns:1fr; gap:0; }
-          select,input[type="number"],input[type="password"] { font-size:16px; }
+          select,input[type="number"],input[type="password"],input[type="text"] { font-size:16px; }
         }
       </style>
       <div class="editor">
@@ -2981,8 +3624,9 @@ class BomRadarCardEditor extends HTMLElement {
           <div class="help-text" id="controls-opacity-help">Open panels stay solid for readability.</div>
         </div>
         <details class="section" data-section="map" ${this._openSections.has('map') ? 'open' : ''}>
-          <summary><span><span class="section-title">Map</span><span class="section-description">Background, size and starting view</span></span></summary>
+          <summary><span><span class="section-title">Map</span><span class="section-description">Radar view, background, size and starting view</span></span></summary>
           <div class="section-content">
+          ${this._renderRadarSource(cfg)}
           <div class="row-inline">
             <div class="row">
               <label for="basemap_provider">Map provider</label>
@@ -3029,17 +3673,6 @@ class BomRadarCardEditor extends HTMLElement {
           </div>
           ${this._toggle('allow_overzoom', 'Closer zoom · experimental', cfg.allow_overzoom === true, 'overzoom-help')}
           <div class="help-text" id="overzoom-help">Allow zoom levels up to 10. This enlarges the map without adding weather detail.</div>
-          <div class="row-inline">
-            <div class="row">
-              <label for="center_latitude">Centre latitude</label>
-              <input type="number" id="center_latitude" step="0.01" min="-90" max="90" placeholder="Home location" aria-describedby="map-centre-help" value="${escapeHtml(cfg.center_latitude ?? '')}">
-            </div>
-            <div class="row">
-              <label for="center_longitude">Centre longitude</label>
-              <input type="number" id="center_longitude" step="0.01" min="-180" max="180" placeholder="Home location" aria-describedby="map-centre-help" value="${escapeHtml(cfg.center_longitude ?? '')}">
-            </div>
-          </div>
-          <div class="help-text" id="map-centre-help">Leave blank to centre the map on your Home Assistant home location.</div>
           ${this._toggle('lock_map', 'Lock map position', cfg.lock_map === true, 'lock-map-help')}
           <div class="help-text" id="lock-map-help">Keep the map at its starting centre and let swipes scroll the dashboard. Map gestures are disabled; zoom buttons still work.</div>
           </div>
@@ -3202,7 +3835,7 @@ class BomRadarCardEditor extends HTMLElement {
       'auto_hide_controls', 'lock_map',
       'show_marker', 'show_zoom', 'show_recenter', 'show_layer_switcher', 'show_playback',
       'show_legend', 'show_weather_legend', 'show_legend_button', 'show_bom_boundaries', 'show_place_names', 'square_style', 'show_layer_label', 'show_attribution', 'allow_overzoom', 'use_custom_accent_color', 'use_custom_location_color',
-      'show_lightning', 'lightning_pulse', 'show_radar_coverage',
+      'show_lightning', 'lightning_pulse', 'show_radar_coverage', 'show_range_rings',
     ];
     toggles.forEach(id => {
       const el = this.shadowRoot.getElementById(id);
@@ -3218,9 +3851,320 @@ class BomRadarCardEditor extends HTMLElement {
       const el = this.shadowRoot.getElementById(`bom_reference_layer__${key}`);
       if (el) el.addEventListener('change', () => this._valueChanged());
     });
+    ['radar_view_national', 'radar_view_station'].forEach((id) => {
+      this.shadowRoot.getElementById(id)?.addEventListener('change', () => this._valueChanged('radar_view'));
+    });
+    this.shadowRoot.getElementById('station_range')?.addEventListener('change', () => this._valueChanged('station_range'));
+    this._bindStationPicker();
     const layerList = this.shadowRoot.querySelector('.layer-list');
     if (layerList) layerList.scrollTop = layersScrollTop;
-    if (focusedId) this.shadowRoot.getElementById(focusedId)?.focus({ preventScroll: true });
+    if (focusedId) {
+      this._restoringFocus = true;
+      this.shadowRoot.getElementById(focusedId)?.focus({ preventScroll: true });
+      this._restoringFocus = false;
+    }
+  }
+
+  _isStationMode(cfg = this._config) {
+    return normalizeStationProductValue(cfg.station_product) !== '';
+  }
+
+  _renderRadarSource(cfg) {
+    const stationMode = this._isStationMode(cfg);
+    const stationValue = normalizeStationProductValue(cfg.station_product);
+    const stationProduct = getStationProduct(stationValue);
+    const requested = parseStationProductId(stationValue);
+    const selectedRadar = getRadarStation(cfg.radar_station);
+    const unusableRadar = !stationMode && !selectedRadar && hasRadarStationValue(cfg.radar_station);
+    const retiredRadar = unusableRadar ? getRetiredRadarStation(cfg.radar_station) : null;
+    const pickerStation = stationMode ? (requested ? getRadarStation(requested.radarId) : null) : selectedRadar;
+    const companionLoaded = this._hass?.config?.components?.includes('bom_radar_station') === true;
+    const publishing = stationMode && companionLoaded ? this._stationStatus?.publishing ?? null : null;
+    if (stationMode && companionLoaded) this._loadStationStatus();
+
+    let pickerText = pickerStation ? `${pickerStation.name} · ${pickerStation.state}` : '';
+    if (!pickerStation && stationMode) pickerText = stationValue;
+    if (unusableRadar) pickerText = retiredRadar ? `${retiredRadar.name} (retired)` : `Unknown radar (${String(cfg.radar_station).trim()})`;
+
+    const ranges = pickerStation && stationMode ? [...getStationRanges(pickerStation.id)] : [];
+    if (stationMode && requested && pickerStation && !ranges.includes(requested.radiusKm)) ranges.push(requested.radiusKm);
+    ranges.sort((a, b) => a - b);
+    const showRange = stationMode && ranges.length > 1;
+    const rangeLabel = (range) => {
+      const id = getStationProductId(pickerStation.id, range);
+      if (!id) return `${range} km · not offered`;
+      return publishing && !publishing.has(id) ? `${range} km · not publishing` : `${range} km`;
+    };
+
+    const notices = [];
+    if (unusableRadar) {
+      notices.push(['radar-station-warning', true, `${escapeHtml(describeUnusableRadarStation(cfg.radar_station))} This card opens at your custom centre or home location until you choose another radar.`]);
+    } else if (stationMode && !stationProduct) {
+      notices.push(['station-warning', true, `${escapeHtml(describeUnsupportedStationProduct(stationValue))} The card shows the national map until you choose a station and range.`]);
+    } else if (stationMode && !companionLoaded) {
+      notices.push(['station-install-help', true, `Station radar needs the BOM Radar Station integration, set up once for this Home Assistant server. <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">Installation guide</a>. Until it is set up, the card shows the national map and says so.`]);
+    } else if (stationMode && publishing && !publishing.has(stationProduct.id)) {
+      notices.push(['station-warning', true, `BOM isn&apos;t publishing ${escapeHtml(stationProduct.label)} right now. Your choice is kept, and the card shows the national map until it returns.`]);
+    }
+    const help = stationMode
+      ? 'Shows BOM&apos;s own image for this radar at a fixed scale, with its range rings and place names. If it stops updating, the card shows the national map and says so.'
+      : 'Centre the national radar mosaic on a radar site. This does not isolate that radar&apos;s observations. Your home marker stays in place.';
+    const describedBy = [...notices.map(([id]) => id), 'radar-station-help'].join(' ');
+
+    return `
+          <fieldset class="radar-view">
+            <legend class="field-label">Radar view</legend>
+            <div class="segmented">
+              <label class="segment"><input type="radio" id="radar_view_national" name="radar_view" value="national" ${stationMode ? '' : 'checked'}><span>National map</span></label>
+              <label class="segment"><input type="radio" id="radar_view_station" name="radar_view" value="station" ${stationMode ? 'checked' : ''}><span>Station radar</span></label>
+            </div>
+          </fieldset>
+          <div class="row">
+            <div class="station-row${showRange ? ' has-range' : ''}">
+              <div class="row">
+                <label for="radar_station" id="radar-station-label">${stationMode ? 'Station' : 'Centre on a radar'}</label>
+                <div class="combobox">
+                  <input type="text" id="radar_station" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="radar-station-options" aria-describedby="${describedBy}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${stationMode ? 'Search stations or places' : 'Home location · search to choose a radar'}" value="${escapeHtml(pickerText)}">
+                  <div class="station-options" id="radar-station-options" role="listbox" aria-labelledby="radar-station-label" hidden></div>
+                </div>
+              </div>
+              ${showRange ? `<div class="row">
+                <label for="station_range">Range</label>
+                <select id="station_range">
+                  ${ranges.map((range) => `<option value="${range}" ${requested?.radiusKm === range ? 'selected' : ''}>${rangeLabel(range)}</option>`).join('')}
+                </select>
+              </div>` : ''}
+            </div>
+            ${notices.map(([id, warning, html]) => `<div class="help-text${warning ? ' editor-warning' : ''}" id="${id}" role="status">${html}</div>`).join('')}
+            <div class="help-text" id="radar-station-help">${help}</div>
+          </div>
+          ${!stationMode && selectedRadar ? `${this._toggle('show_range_rings', 'Distance rings around radar', cfg.show_range_rings === true, 'range-rings-help')}
+          <div class="help-text" id="range-rings-help">Show distances in kilometres at zoom 6 and above, on rain rate, reflectivity and estimated rain 1 hr. Rings are distance guides, not coverage boundaries.</div>` : ''}
+          ${stationMode ? '' : `<div class="row-inline">
+            <div class="row">
+              <label for="center_latitude">Centre latitude</label>
+              <input type="number" id="center_latitude" ${selectedRadar ? 'disabled' : ''} step="0.01" min="-90" max="90" placeholder="Home location" aria-describedby="map-centre-help" value="${escapeHtml(cfg.center_latitude ?? '')}">
+            </div>
+            <div class="row">
+              <label for="center_longitude">Centre longitude</label>
+              <input type="number" id="center_longitude" ${selectedRadar ? 'disabled' : ''} step="0.01" min="-180" max="180" placeholder="Home location" aria-describedby="map-centre-help" value="${escapeHtml(cfg.center_longitude ?? '')}">
+            </div>
+          </div>
+          <div class="help-text" id="map-centre-help">${selectedRadar ? 'Saved coordinates are kept while a radar is selected. Choose Home location to use them again.' : 'Leave blank to centre the map on your Home Assistant home location.'}</div>`}`;
+  }
+
+  // Home Assistant replaces the hass object on every state change, but its
+  // connection (and with it the server and login) stays the same. Replies are
+  // matched to that connection, so an ordinary state update while the request
+  // is pending does not discard a valid reply.
+  _loadStationStatus() {
+    const hass = this._hass;
+    const connection = getHassConnectionKey(hass);
+    if (this._stationStatusRequest?.connection === connection) return;
+    const request = { connection };
+    this._stationStatusRequest = request;
+    fetchStationCatalogueStatus(hass).then((status) => {
+      if (this._stationStatusRequest !== request) return;
+      this._stationStatusRequest = null;
+      if (getHassConnectionKey(this._hass) !== connection) {
+        // The editor moved to another connection meanwhile: ask that one.
+        if (this._wantsStationStatus()) this._loadStationStatus();
+        return;
+      }
+      // Unknown availability (no reply, or the integration could not list
+      // BOM's feed) is asked again shortly; it never reads as "not publishing".
+      if (!status || status.error) this._scheduleStationStatusRetry();
+      if (!status) return;
+      const unchanged = sameStationAvailability(status, this._stationStatus);
+      this._stationStatus = status;
+      if (unchanged) return;
+      // Never rebuild the picker while someone is using it.
+      if (this._stationPickerOpen) this._renderPending = true;
+      else this._render();
+    });
+  }
+
+  _wantsStationStatus() {
+    return this._isStationMode() && this._hass?.config?.components?.includes('bom_radar_station') === true;
+  }
+
+  _scheduleStationStatusRetry() {
+    if (this._stationStatusRetry) return;
+    this._stationStatusRetry = setTimeout(() => {
+      this._stationStatusRetry = null;
+      if (this._wantsStationStatus()) this._loadStationStatus();
+    }, STATION_CATALOGUE_RETRY_MS);
+  }
+
+  _bindStationPicker() {
+    const input = this.shadowRoot.getElementById('radar_station');
+    const listbox = this.shadowRoot.getElementById('radar-station-options');
+    if (!input || !listbox || input.getAttribute?.('role') !== 'combobox') return;
+    const stationMode = this._isStationMode();
+    const requested = parseStationProductId(this._config.station_product);
+    const currentId = stationMode ? requested?.radarId ?? null : getRadarStation(this._config.radar_station)?.id ?? '';
+    const shownText = input.value;
+    const publishing = this._stationStatus?.publishing ?? null;
+    const pool = stationMode ? getStationsWithProducts() : RADAR_STATIONS;
+    const home = { id: '', name: 'Home location', state: '' };
+    let results = [];
+    let active = -1;
+
+    const meta = (station) => {
+      if (!station.id) return 'Default';
+      if (!stationMode) return station.state;
+      const ranges = getStationRanges(station.id);
+      if (publishing && !ranges.some((range) => publishing.has(getStationProductId(station.id, range)))) {
+        return `${station.state} · not publishing`;
+      }
+      return `${station.state} · ${ranges[0]}–${ranges.at(-1)} km`;
+    };
+    const syncActive = () => {
+      listbox.querySelectorAll('[role="option"]').forEach((option) => {
+        option.classList.toggle('is-active', Number(option.dataset.index) === active);
+      });
+      if (active < 0) {
+        input.removeAttribute('aria-activedescendant');
+        return;
+      }
+      input.setAttribute('aria-activedescendant', `radar-station-option-${active}`);
+      this.shadowRoot.getElementById(`radar-station-option-${active}`)?.scrollIntoView?.({ block: 'nearest' });
+    };
+    const open = (query) => {
+      const matches = searchRadarStations(query, pool);
+      results = !stationMode && !query.trim() ? [home, ...matches] : matches;
+      listbox.innerHTML = results.length
+        ? results.map((station, index) => `<div class="station-option" role="option" id="radar-station-option-${index}" data-index="${index}" aria-selected="${station.id === currentId}"><span class="option-name">${escapeHtml(station.name)}</span><span class="option-meta">${escapeHtml(meta(station))}</span></div>`).join('')
+        : `<div class="station-empty">No radar matches “${escapeHtml(query.trim())}”</div>`;
+      const selected = query.trim() ? -1 : results.findIndex((station) => station.id === currentId);
+      active = results.length ? Math.max(0, selected) : -1;
+      listbox.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      this._stationPickerOpen = true;
+      syncActive();
+    };
+    const close = (restoreText = true) => {
+      listbox.hidden = true;
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+      if (restoreText) input.value = shownText;
+      this._stationPickerOpen = false;
+      if (this._renderPending) {
+        this._renderPending = false;
+        this._render();
+      }
+    };
+    const choose = (index) => {
+      const station = results[index];
+      if (!station) return;
+      input.value = station.id ? `${station.name} · ${station.state}` : '';
+      this._renderPending = false;
+      close(false);
+      if (station.id !== currentId) this._chooseRadarStation(station.id);
+    };
+
+    input.addEventListener('focus', () => {
+      // Selecting the shown name lets typing replace it.
+      input.select?.();
+      if (!this._restoringFocus) open('');
+    });
+    input.addEventListener('click', () => {
+      if (listbox.hidden) open('');
+    });
+    // Text typed after the shown name (without selecting it first) is a new search.
+    input.addEventListener('input', () => open(
+      shownText && input.value.startsWith(shownText) ? input.value.slice(shownText.length) : input.value,
+    ));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (listbox.hidden) {
+          open('');
+          return;
+        }
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        active = results.length ? Math.min(results.length - 1, Math.max(0, active + step)) : -1;
+        syncActive();
+      } else if (event.key === 'Enter') {
+        if (!listbox.hidden && active >= 0) {
+          event.preventDefault();
+          choose(active);
+        }
+      } else if (event.key === 'Escape') {
+        if (!listbox.hidden) {
+          // Close the list without closing Home Assistant's dialog.
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+          input.select?.();
+        }
+      }
+    });
+    input.addEventListener('blur', () => close());
+    // Keep focus in the input while choosing with a pointer.
+    listbox.addEventListener('mousedown', (event) => event.preventDefault());
+    listbox.addEventListener('click', (event) => {
+      const option = event.target?.closest?.('[role="option"]');
+      if (option) choose(Number(option.dataset.index));
+    });
+  }
+
+  _chooseRadarStation(id) {
+    this._pickedStation = id;
+    try {
+      this._valueChanged('radar_station');
+    } finally {
+      this._pickedStation = undefined;
+    }
+  }
+
+  // Radar view, station and range. Only an explicit choice here changes the
+  // saved radar_station / station_product, so other edits keep saved values,
+  // including a station product BOM is not publishing right now.
+  _applyRadarSource(config, source) {
+    const get = (id) => this.shadowRoot.getElementById(id);
+    if (!get('radar_view_station')) return;
+    const view = get('radar_view_station').checked ? 'station' : 'national';
+    const saved = normalizeStationProductValue(this._config.station_product);
+    const wasStation = saved !== '';
+    const picked = source === 'radar_station' ? this._pickedStation : undefined;
+    if (view === 'national') {
+      if (wasStation && source === 'radar_view') {
+        delete config.station_product;
+        const station = getRadarStation(parseStationProductId(saved)?.radarId);
+        if (station) config.radar_station = station.id;
+      }
+      if (picked !== undefined) {
+        if (picked === '') delete config.radar_station;
+        else config.radar_station = picked;
+      }
+      return;
+    }
+    const publishing = this._stationStatus?.publishing ?? null;
+    if (!wasStation) {
+      // Start from the centred radar, or the one nearest home.
+      const centred = getRadarStation(config.radar_station);
+      const start = (centred && getStationRanges(centred.id).length ? centred : null) ??
+        getNearestRadarStation(this._hass?.config?.latitude, this._hass?.config?.longitude, getStationsWithProducts()) ??
+        getRadarStation('4');
+      config.station_product = getStationProductId(start.id, getDefaultStationRange(start.id, publishing));
+      delete config.radar_station;
+      return;
+    }
+    if (picked) {
+      // Keep the chosen range where the new radar offers it.
+      const current = parseStationProductId(saved);
+      const range = current && getStationRanges(picked).includes(current.radiusKm)
+        ? current.radiusKm : getDefaultStationRange(picked, publishing);
+      config.station_product = getStationProductId(picked, range);
+      delete config.radar_station;
+    } else if (source === 'station_range') {
+      const id = getStationProductId(parseStationProductId(saved)?.radarId, Number(get('station_range').value));
+      if (id) {
+        config.station_product = id;
+        delete config.radar_station;
+      }
+    }
   }
 
   _toggle(id, label, checked, describedBy = '') {
@@ -3235,10 +4179,12 @@ class BomRadarCardEditor extends HTMLElement {
     `;
   }
 
-  _valueChanged() {
+  _valueChanged(source = null) {
     const config = { ...this._config };
 
     const get = (id) => this.shadowRoot.getElementById(id);
+
+    this._applyRadarSource(config, source);
 
     const layer = get('layer');
     if (layer) config.layer = layer.value;
@@ -3367,7 +4313,7 @@ class BomRadarCardEditor extends HTMLElement {
       'auto_hide_controls', 'lock_map',
       'show_marker', 'show_zoom', 'show_recenter', 'show_layer_switcher', 'show_playback',
       'show_legend', 'show_weather_legend', 'show_legend_button', 'show_bom_boundaries', 'show_place_names', 'square_style', 'show_layer_label', 'show_attribution', 'allow_overzoom',
-      'show_lightning', 'lightning_pulse', 'show_radar_coverage',
+      'show_lightning', 'lightning_pulse', 'show_radar_coverage', 'show_range_rings',
     ];
     toggleFields.forEach(id => {
       const el = get(id);

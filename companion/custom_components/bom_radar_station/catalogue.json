@@ -1,0 +1,1271 @@
+{
+  "schema": 1,
+  "surveyed": "2026-11-21T07:15:52Z",
+  "products": {
+    "IDR011": {
+      "radar_id": "1",
+      "radius_km": 512,
+      "name": "Melbourne (Broadmeadows)"
+    },
+    "IDR012": {
+      "radar_id": "1",
+      "radius_km": 256,
+      "name": "Melbourne (Broadmeadows)"
+    },
+    "IDR013": {
+      "radar_id": "1",
+      "radius_km": 128,
+      "name": "Melbourne (Broadmeadows)"
+    },
+    "IDR014": {
+      "radar_id": "1",
+      "radius_km": 64,
+      "name": "Melbourne (Broadmeadows)"
+    },
+    "IDR021": {
+      "radar_id": "2",
+      "radius_km": 512,
+      "name": "Melbourne (Laverton)"
+    },
+    "IDR022": {
+      "radar_id": "2",
+      "radius_km": 256,
+      "name": "Melbourne (Laverton)"
+    },
+    "IDR023": {
+      "radar_id": "2",
+      "radius_km": 128,
+      "name": "Melbourne (Laverton)"
+    },
+    "IDR024": {
+      "radar_id": "2",
+      "radius_km": 64,
+      "name": "Melbourne (Laverton)"
+    },
+    "IDR031": {
+      "radar_id": "3",
+      "radius_km": 512,
+      "name": "Wollongong (Appin)"
+    },
+    "IDR032": {
+      "radar_id": "3",
+      "radius_km": 256,
+      "name": "Wollongong (Appin)"
+    },
+    "IDR033": {
+      "radar_id": "3",
+      "radius_km": 128,
+      "name": "Wollongong (Appin)"
+    },
+    "IDR034": {
+      "radar_id": "3",
+      "radius_km": 64,
+      "name": "Wollongong (Appin)"
+    },
+    "IDR041": {
+      "radar_id": "4",
+      "radius_km": 512,
+      "name": "Newcastle"
+    },
+    "IDR042": {
+      "radar_id": "4",
+      "radius_km": 256,
+      "name": "Newcastle"
+    },
+    "IDR043": {
+      "radar_id": "4",
+      "radius_km": 128,
+      "name": "Newcastle"
+    },
+    "IDR044": {
+      "radar_id": "4",
+      "radius_km": 64,
+      "name": "Newcastle"
+    },
+    "IDR061": {
+      "radar_id": "6",
+      "radius_km": 512,
+      "name": "Geraldton"
+    },
+    "IDR062": {
+      "radar_id": "6",
+      "radius_km": 256,
+      "name": "Geraldton"
+    },
+    "IDR063": {
+      "radar_id": "6",
+      "radius_km": 128,
+      "name": "Geraldton"
+    },
+    "IDR064": {
+      "radar_id": "6",
+      "radius_km": 64,
+      "name": "Geraldton"
+    },
+    "IDR071": {
+      "radar_id": "7",
+      "radius_km": 512,
+      "name": "Wyndham"
+    },
+    "IDR072": {
+      "radar_id": "7",
+      "radius_km": 256,
+      "name": "Wyndham"
+    },
+    "IDR073": {
+      "radar_id": "7",
+      "radius_km": 128,
+      "name": "Wyndham"
+    },
+    "IDR081": {
+      "radar_id": "8",
+      "radius_km": 512,
+      "name": "Gympie (Mount Kanigan)"
+    },
+    "IDR082": {
+      "radar_id": "8",
+      "radius_km": 256,
+      "name": "Gympie (Mount Kanigan)"
+    },
+    "IDR083": {
+      "radar_id": "8",
+      "radius_km": 128,
+      "name": "Gympie (Mount Kanigan)"
+    },
+    "IDR084": {
+      "radar_id": "8",
+      "radius_km": 64,
+      "name": "Gympie (Mount Kanigan)"
+    },
+    "IDR101": {
+      "radar_id": "10",
+      "radius_km": 512,
+      "name": "Darwin Airport"
+    },
+    "IDR102": {
+      "radar_id": "10",
+      "radius_km": 256,
+      "name": "Darwin Airport"
+    },
+    "IDR103": {
+      "radar_id": "10",
+      "radius_km": 128,
+      "name": "Darwin Airport"
+    },
+    "IDR104": {
+      "radar_id": "10",
+      "radius_km": 64,
+      "name": "Darwin Airport"
+    },
+    "IDR141": {
+      "radar_id": "14",
+      "radius_km": 512,
+      "name": "Mount Gambier"
+    },
+    "IDR142": {
+      "radar_id": "14",
+      "radius_km": 256,
+      "name": "Mount Gambier"
+    },
+    "IDR143": {
+      "radar_id": "14",
+      "radius_km": 128,
+      "name": "Mount Gambier"
+    },
+    "IDR161": {
+      "radar_id": "16",
+      "radius_km": 512,
+      "name": "Port Hedland"
+    },
+    "IDR162": {
+      "radar_id": "16",
+      "radius_km": 256,
+      "name": "Port Hedland"
+    },
+    "IDR163": {
+      "radar_id": "16",
+      "radius_km": 128,
+      "name": "Port Hedland"
+    },
+    "IDR171": {
+      "radar_id": "17",
+      "radius_km": 512,
+      "name": "Broome"
+    },
+    "IDR172": {
+      "radar_id": "17",
+      "radius_km": 256,
+      "name": "Broome"
+    },
+    "IDR173": {
+      "radar_id": "17",
+      "radius_km": 128,
+      "name": "Broome"
+    },
+    "IDR174": {
+      "radar_id": "17",
+      "radius_km": 64,
+      "name": "Broome"
+    },
+    "IDR191": {
+      "radar_id": "19",
+      "radius_km": 512,
+      "name": "Cairns"
+    },
+    "IDR192": {
+      "radar_id": "19",
+      "radius_km": 256,
+      "name": "Cairns"
+    },
+    "IDR193": {
+      "radar_id": "19",
+      "radius_km": 128,
+      "name": "Cairns"
+    },
+    "IDR194": {
+      "radar_id": "19",
+      "radius_km": 64,
+      "name": "Cairns"
+    },
+    "IDR221": {
+      "radar_id": "22",
+      "radius_km": 512,
+      "name": "Mackay"
+    },
+    "IDR222": {
+      "radar_id": "22",
+      "radius_km": 256,
+      "name": "Mackay"
+    },
+    "IDR223": {
+      "radar_id": "22",
+      "radius_km": 128,
+      "name": "Mackay"
+    },
+    "IDR224": {
+      "radar_id": "22",
+      "radius_km": 64,
+      "name": "Mackay"
+    },
+    "IDR231": {
+      "radar_id": "23",
+      "radius_km": 512,
+      "name": "Gladstone"
+    },
+    "IDR232": {
+      "radar_id": "23",
+      "radius_km": 256,
+      "name": "Gladstone"
+    },
+    "IDR233": {
+      "radar_id": "23",
+      "radius_km": 128,
+      "name": "Gladstone"
+    },
+    "IDR241": {
+      "radar_id": "24",
+      "radius_km": 512,
+      "name": "Bowen"
+    },
+    "IDR242": {
+      "radar_id": "24",
+      "radius_km": 256,
+      "name": "Bowen"
+    },
+    "IDR243": {
+      "radar_id": "24",
+      "radius_km": 128,
+      "name": "Bowen"
+    },
+    "IDR251": {
+      "radar_id": "25",
+      "radius_km": 512,
+      "name": "Alice Springs"
+    },
+    "IDR252": {
+      "radar_id": "25",
+      "radius_km": 256,
+      "name": "Alice Springs"
+    },
+    "IDR253": {
+      "radar_id": "25",
+      "radius_km": 128,
+      "name": "Alice Springs"
+    },
+    "IDR261": {
+      "radar_id": "26",
+      "radius_km": 512,
+      "name": "Perth Airport"
+    },
+    "IDR262": {
+      "radar_id": "26",
+      "radius_km": 256,
+      "name": "Perth Airport"
+    },
+    "IDR263": {
+      "radar_id": "26",
+      "radius_km": 128,
+      "name": "Perth Airport"
+    },
+    "IDR264": {
+      "radar_id": "26",
+      "radius_km": 64,
+      "name": "Perth Airport"
+    },
+    "IDR271": {
+      "radar_id": "27",
+      "radius_km": 512,
+      "name": "Woomera"
+    },
+    "IDR272": {
+      "radar_id": "27",
+      "radius_km": 256,
+      "name": "Woomera"
+    },
+    "IDR273": {
+      "radar_id": "27",
+      "radius_km": 128,
+      "name": "Woomera"
+    },
+    "IDR281": {
+      "radar_id": "28",
+      "radius_km": 512,
+      "name": "Grafton"
+    },
+    "IDR282": {
+      "radar_id": "28",
+      "radius_km": 256,
+      "name": "Grafton"
+    },
+    "IDR283": {
+      "radar_id": "28",
+      "radius_km": 128,
+      "name": "Grafton"
+    },
+    "IDR291": {
+      "radar_id": "29",
+      "radius_km": 512,
+      "name": "Learmonth"
+    },
+    "IDR292": {
+      "radar_id": "29",
+      "radius_km": 256,
+      "name": "Learmonth"
+    },
+    "IDR293": {
+      "radar_id": "29",
+      "radius_km": 128,
+      "name": "Learmonth"
+    },
+    "IDR311": {
+      "radar_id": "31",
+      "radius_km": 512,
+      "name": "Albany"
+    },
+    "IDR312": {
+      "radar_id": "31",
+      "radius_km": 256,
+      "name": "Albany"
+    },
+    "IDR313": {
+      "radar_id": "31",
+      "radius_km": 128,
+      "name": "Albany"
+    },
+    "IDR314": {
+      "radar_id": "31",
+      "radius_km": 64,
+      "name": "Albany"
+    },
+    "IDR321": {
+      "radar_id": "32",
+      "radius_km": 512,
+      "name": "Esperance"
+    },
+    "IDR322": {
+      "radar_id": "32",
+      "radius_km": 256,
+      "name": "Esperance"
+    },
+    "IDR323": {
+      "radar_id": "32",
+      "radius_km": 128,
+      "name": "Esperance"
+    },
+    "IDR324": {
+      "radar_id": "32",
+      "radius_km": 64,
+      "name": "Esperance"
+    },
+    "IDR331": {
+      "radar_id": "33",
+      "radius_km": 512,
+      "name": "Ceduna"
+    },
+    "IDR332": {
+      "radar_id": "33",
+      "radius_km": 256,
+      "name": "Ceduna"
+    },
+    "IDR333": {
+      "radar_id": "33",
+      "radius_km": 128,
+      "name": "Ceduna"
+    },
+    "IDR334": {
+      "radar_id": "33",
+      "radius_km": 64,
+      "name": "Ceduna"
+    },
+    "IDR361": {
+      "radar_id": "36",
+      "radius_km": 512,
+      "name": "Mornington Island (Gulf of Carpentaria)"
+    },
+    "IDR362": {
+      "radar_id": "36",
+      "radius_km": 256,
+      "name": "Mornington Island (Gulf of Carpentaria)"
+    },
+    "IDR363": {
+      "radar_id": "36",
+      "radius_km": 128,
+      "name": "Mornington Island (Gulf of Carpentaria)"
+    },
+    "IDR371": {
+      "radar_id": "37",
+      "radius_km": 512,
+      "name": "Hobart Airport"
+    },
+    "IDR372": {
+      "radar_id": "37",
+      "radius_km": 256,
+      "name": "Hobart Airport"
+    },
+    "IDR373": {
+      "radar_id": "37",
+      "radius_km": 128,
+      "name": "Hobart Airport"
+    },
+    "IDR381": {
+      "radar_id": "38",
+      "radius_km": 512,
+      "name": "Newdegate"
+    },
+    "IDR382": {
+      "radar_id": "38",
+      "radius_km": 256,
+      "name": "Newdegate"
+    },
+    "IDR383": {
+      "radar_id": "38",
+      "radius_km": 128,
+      "name": "Newdegate"
+    },
+    "IDR384": {
+      "radar_id": "38",
+      "radius_km": 64,
+      "name": "Newdegate"
+    },
+    "IDR391": {
+      "radar_id": "39",
+      "radius_km": 512,
+      "name": "Halls Creek"
+    },
+    "IDR392": {
+      "radar_id": "39",
+      "radius_km": 256,
+      "name": "Halls Creek"
+    },
+    "IDR393": {
+      "radar_id": "39",
+      "radius_km": 128,
+      "name": "Halls Creek"
+    },
+    "IDR394": {
+      "radar_id": "39",
+      "radius_km": 64,
+      "name": "Halls Creek"
+    },
+    "IDR401": {
+      "radar_id": "40",
+      "radius_km": 512,
+      "name": "Canberra (Captains Flat)"
+    },
+    "IDR402": {
+      "radar_id": "40",
+      "radius_km": 256,
+      "name": "Canberra (Captains Flat)"
+    },
+    "IDR403": {
+      "radar_id": "40",
+      "radius_km": 128,
+      "name": "Canberra (Captains Flat)"
+    },
+    "IDR404": {
+      "radar_id": "40",
+      "radius_km": 64,
+      "name": "Canberra (Captains Flat)"
+    },
+    "IDR411": {
+      "radar_id": "41",
+      "radius_km": 512,
+      "name": "Willis Island"
+    },
+    "IDR412": {
+      "radar_id": "41",
+      "radius_km": 256,
+      "name": "Willis Island"
+    },
+    "IDR413": {
+      "radar_id": "41",
+      "radius_km": 128,
+      "name": "Willis Island"
+    },
+    "IDR421": {
+      "radar_id": "42",
+      "radius_km": 512,
+      "name": "Katherine (Tindal)"
+    },
+    "IDR422": {
+      "radar_id": "42",
+      "radius_km": 256,
+      "name": "Katherine (Tindal)"
+    },
+    "IDR423": {
+      "radar_id": "42",
+      "radius_km": 128,
+      "name": "Katherine (Tindal)"
+    },
+    "IDR424": {
+      "radar_id": "42",
+      "radius_km": 64,
+      "name": "Katherine (Tindal)"
+    },
+    "IDR441": {
+      "radar_id": "44",
+      "radius_km": 512,
+      "name": "Giles"
+    },
+    "IDR442": {
+      "radar_id": "44",
+      "radius_km": 256,
+      "name": "Giles"
+    },
+    "IDR443": {
+      "radar_id": "44",
+      "radius_km": 128,
+      "name": "Giles"
+    },
+    "IDR461": {
+      "radar_id": "46",
+      "radius_km": 512,
+      "name": "Adelaide (Sellicks Hill)"
+    },
+    "IDR462": {
+      "radar_id": "46",
+      "radius_km": 256,
+      "name": "Adelaide (Sellicks Hill)"
+    },
+    "IDR463": {
+      "radar_id": "46",
+      "radius_km": 128,
+      "name": "Adelaide (Sellicks Hill)"
+    },
+    "IDR481": {
+      "radar_id": "48",
+      "radius_km": 512,
+      "name": "Kalgoorlie"
+    },
+    "IDR482": {
+      "radar_id": "48",
+      "radius_km": 256,
+      "name": "Kalgoorlie"
+    },
+    "IDR483": {
+      "radar_id": "48",
+      "radius_km": 128,
+      "name": "Kalgoorlie"
+    },
+    "IDR484": {
+      "radar_id": "48",
+      "radius_km": 64,
+      "name": "Kalgoorlie"
+    },
+    "IDR491": {
+      "radar_id": "49",
+      "radius_km": 512,
+      "name": "Yarrawonga"
+    },
+    "IDR492": {
+      "radar_id": "49",
+      "radius_km": 256,
+      "name": "Yarrawonga"
+    },
+    "IDR493": {
+      "radar_id": "49",
+      "radius_km": 128,
+      "name": "Yarrawonga"
+    },
+    "IDR494": {
+      "radar_id": "49",
+      "radius_km": 64,
+      "name": "Yarrawonga"
+    },
+    "IDR501": {
+      "radar_id": "50",
+      "radius_km": 512,
+      "name": "Brisbane (Marburg)"
+    },
+    "IDR502": {
+      "radar_id": "50",
+      "radius_km": 256,
+      "name": "Brisbane (Marburg)"
+    },
+    "IDR503": {
+      "radar_id": "50",
+      "radius_km": 128,
+      "name": "Brisbane (Marburg)"
+    },
+    "IDR504": {
+      "radar_id": "50",
+      "radius_km": 64,
+      "name": "Brisbane (Marburg)"
+    },
+    "IDR521": {
+      "radar_id": "52",
+      "radius_km": 512,
+      "name": "NW Tasmania (West Takone)"
+    },
+    "IDR522": {
+      "radar_id": "52",
+      "radius_km": 256,
+      "name": "NW Tasmania (West Takone)"
+    },
+    "IDR523": {
+      "radar_id": "52",
+      "radius_km": 128,
+      "name": "NW Tasmania (West Takone)"
+    },
+    "IDR524": {
+      "radar_id": "52",
+      "radius_km": 64,
+      "name": "NW Tasmania (West Takone)"
+    },
+    "IDR531": {
+      "radar_id": "53",
+      "radius_km": 512,
+      "name": "Moree"
+    },
+    "IDR532": {
+      "radar_id": "53",
+      "radius_km": 256,
+      "name": "Moree"
+    },
+    "IDR533": {
+      "radar_id": "53",
+      "radius_km": 128,
+      "name": "Moree"
+    },
+    "IDR551": {
+      "radar_id": "55",
+      "radius_km": 512,
+      "name": "Wagga Wagga"
+    },
+    "IDR552": {
+      "radar_id": "55",
+      "radius_km": 256,
+      "name": "Wagga Wagga"
+    },
+    "IDR553": {
+      "radar_id": "55",
+      "radius_km": 128,
+      "name": "Wagga Wagga"
+    },
+    "IDR561": {
+      "radar_id": "56",
+      "radius_km": 512,
+      "name": "Longreach"
+    },
+    "IDR562": {
+      "radar_id": "56",
+      "radius_km": 256,
+      "name": "Longreach"
+    },
+    "IDR563": {
+      "radar_id": "56",
+      "radius_km": 128,
+      "name": "Longreach"
+    },
+    "IDR581": {
+      "radar_id": "58",
+      "radius_km": 512,
+      "name": "South Doodlakine"
+    },
+    "IDR582": {
+      "radar_id": "58",
+      "radius_km": 256,
+      "name": "South Doodlakine"
+    },
+    "IDR583": {
+      "radar_id": "58",
+      "radius_km": 128,
+      "name": "South Doodlakine"
+    },
+    "IDR584": {
+      "radar_id": "58",
+      "radius_km": 64,
+      "name": "South Doodlakine"
+    },
+    "IDR621": {
+      "radar_id": "62",
+      "radius_km": 512,
+      "name": "Norfolk Island"
+    },
+    "IDR622": {
+      "radar_id": "62",
+      "radius_km": 256,
+      "name": "Norfolk Island"
+    },
+    "IDR623": {
+      "radar_id": "62",
+      "radius_km": 128,
+      "name": "Norfolk Island"
+    },
+    "IDR631": {
+      "radar_id": "63",
+      "radius_km": 512,
+      "name": "Darwin (Berrimah)"
+    },
+    "IDR632": {
+      "radar_id": "63",
+      "radius_km": 256,
+      "name": "Darwin (Berrimah)"
+    },
+    "IDR633": {
+      "radar_id": "63",
+      "radius_km": 128,
+      "name": "Darwin (Berrimah)"
+    },
+    "IDR634": {
+      "radar_id": "63",
+      "radius_km": 64,
+      "name": "Darwin (Berrimah)"
+    },
+    "IDR641": {
+      "radar_id": "64",
+      "radius_km": 512,
+      "name": "Adelaide (Buckland Park)"
+    },
+    "IDR642": {
+      "radar_id": "64",
+      "radius_km": 256,
+      "name": "Adelaide (Buckland Park)"
+    },
+    "IDR643": {
+      "radar_id": "64",
+      "radius_km": 128,
+      "name": "Adelaide (Buckland Park)"
+    },
+    "IDR644": {
+      "radar_id": "64",
+      "radius_km": 64,
+      "name": "Adelaide (Buckland Park)"
+    },
+    "IDR661": {
+      "radar_id": "66",
+      "radius_km": 512,
+      "name": "Brisbane (Mt Stapylton)"
+    },
+    "IDR662": {
+      "radar_id": "66",
+      "radius_km": 256,
+      "name": "Brisbane (Mt Stapylton)"
+    },
+    "IDR663": {
+      "radar_id": "66",
+      "radius_km": 128,
+      "name": "Brisbane (Mt Stapylton)"
+    },
+    "IDR664": {
+      "radar_id": "66",
+      "radius_km": 64,
+      "name": "Brisbane (Mt Stapylton)"
+    },
+    "IDR671": {
+      "radar_id": "67",
+      "radius_km": 512,
+      "name": "Warrego"
+    },
+    "IDR672": {
+      "radar_id": "67",
+      "radius_km": 256,
+      "name": "Warrego"
+    },
+    "IDR673": {
+      "radar_id": "67",
+      "radius_km": 128,
+      "name": "Warrego"
+    },
+    "IDR681": {
+      "radar_id": "68",
+      "radius_km": 512,
+      "name": "Bairnsdale"
+    },
+    "IDR682": {
+      "radar_id": "68",
+      "radius_km": 256,
+      "name": "Bairnsdale"
+    },
+    "IDR683": {
+      "radar_id": "68",
+      "radius_km": 128,
+      "name": "Bairnsdale"
+    },
+    "IDR684": {
+      "radar_id": "68",
+      "radius_km": 64,
+      "name": "Bairnsdale"
+    },
+    "IDR691": {
+      "radar_id": "69",
+      "radius_km": 512,
+      "name": "Namoi (Blackjack Mountain)"
+    },
+    "IDR692": {
+      "radar_id": "69",
+      "radius_km": 256,
+      "name": "Namoi (Blackjack Mountain)"
+    },
+    "IDR693": {
+      "radar_id": "69",
+      "radius_km": 128,
+      "name": "Namoi (Blackjack Mountain)"
+    },
+    "IDR694": {
+      "radar_id": "69",
+      "radius_km": 64,
+      "name": "Namoi (Blackjack Mountain)"
+    },
+    "IDR701": {
+      "radar_id": "70",
+      "radius_km": 512,
+      "name": "Perth (Serpentine)"
+    },
+    "IDR702": {
+      "radar_id": "70",
+      "radius_km": 256,
+      "name": "Perth (Serpentine)"
+    },
+    "IDR703": {
+      "radar_id": "70",
+      "radius_km": 128,
+      "name": "Perth (Serpentine)"
+    },
+    "IDR704": {
+      "radar_id": "70",
+      "radius_km": 64,
+      "name": "Perth (Serpentine)"
+    },
+    "IDR711": {
+      "radar_id": "71",
+      "radius_km": 512,
+      "name": "Sydney (Terrey Hills)"
+    },
+    "IDR712": {
+      "radar_id": "71",
+      "radius_km": 256,
+      "name": "Sydney (Terrey Hills)"
+    },
+    "IDR713": {
+      "radar_id": "71",
+      "radius_km": 128,
+      "name": "Sydney (Terrey Hills)"
+    },
+    "IDR714": {
+      "radar_id": "71",
+      "radius_km": 64,
+      "name": "Sydney (Terrey Hills)"
+    },
+    "IDR721": {
+      "radar_id": "72",
+      "radius_km": 512,
+      "name": "Emerald"
+    },
+    "IDR722": {
+      "radar_id": "72",
+      "radius_km": 256,
+      "name": "Emerald"
+    },
+    "IDR723": {
+      "radar_id": "72",
+      "radius_km": 128,
+      "name": "Emerald"
+    },
+    "IDR724": {
+      "radar_id": "72",
+      "radius_km": 64,
+      "name": "Emerald"
+    },
+    "IDR741": {
+      "radar_id": "74",
+      "radius_km": 512,
+      "name": "Greenvale"
+    },
+    "IDR742": {
+      "radar_id": "74",
+      "radius_km": 256,
+      "name": "Greenvale"
+    },
+    "IDR743": {
+      "radar_id": "74",
+      "radius_km": 128,
+      "name": "Greenvale"
+    },
+    "IDR744": {
+      "radar_id": "74",
+      "radius_km": 64,
+      "name": "Greenvale"
+    },
+    "IDR751": {
+      "radar_id": "75",
+      "radius_km": 512,
+      "name": "Mount Isa"
+    },
+    "IDR752": {
+      "radar_id": "75",
+      "radius_km": 256,
+      "name": "Mount Isa"
+    },
+    "IDR753": {
+      "radar_id": "75",
+      "radius_km": 128,
+      "name": "Mount Isa"
+    },
+    "IDR754": {
+      "radar_id": "75",
+      "radius_km": 64,
+      "name": "Mount Isa"
+    },
+    "IDR761": {
+      "radar_id": "76",
+      "radius_km": 512,
+      "name": "Hobart (Mt Koonya)"
+    },
+    "IDR762": {
+      "radar_id": "76",
+      "radius_km": 256,
+      "name": "Hobart (Mt Koonya)"
+    },
+    "IDR763": {
+      "radar_id": "76",
+      "radius_km": 128,
+      "name": "Hobart (Mt Koonya)"
+    },
+    "IDR764": {
+      "radar_id": "76",
+      "radius_km": 64,
+      "name": "Hobart (Mt Koonya)"
+    },
+    "IDR771": {
+      "radar_id": "77",
+      "radius_km": 512,
+      "name": "Warruwi"
+    },
+    "IDR772": {
+      "radar_id": "77",
+      "radius_km": 256,
+      "name": "Warruwi"
+    },
+    "IDR773": {
+      "radar_id": "77",
+      "radius_km": 128,
+      "name": "Warruwi"
+    },
+    "IDR774": {
+      "radar_id": "77",
+      "radius_km": 64,
+      "name": "Warruwi"
+    },
+    "IDR781": {
+      "radar_id": "78",
+      "radius_km": 512,
+      "name": "Weipa"
+    },
+    "IDR782": {
+      "radar_id": "78",
+      "radius_km": 256,
+      "name": "Weipa"
+    },
+    "IDR783": {
+      "radar_id": "78",
+      "radius_km": 128,
+      "name": "Weipa"
+    },
+    "IDR784": {
+      "radar_id": "78",
+      "radius_km": 64,
+      "name": "Weipa"
+    },
+    "IDR791": {
+      "radar_id": "79",
+      "radius_km": 512,
+      "name": "Watheroo"
+    },
+    "IDR792": {
+      "radar_id": "79",
+      "radius_km": 256,
+      "name": "Watheroo"
+    },
+    "IDR793": {
+      "radar_id": "79",
+      "radius_km": 128,
+      "name": "Watheroo"
+    },
+    "IDR794": {
+      "radar_id": "79",
+      "radius_km": 64,
+      "name": "Watheroo"
+    },
+    "IDR931": {
+      "radar_id": "93",
+      "radius_km": 512,
+      "name": "Brewarrina"
+    },
+    "IDR932": {
+      "radar_id": "93",
+      "radius_km": 256,
+      "name": "Brewarrina"
+    },
+    "IDR933": {
+      "radar_id": "93",
+      "radius_km": 128,
+      "name": "Brewarrina"
+    },
+    "IDR934": {
+      "radar_id": "93",
+      "radius_km": 64,
+      "name": "Brewarrina"
+    },
+    "IDR941": {
+      "radar_id": "94",
+      "radius_km": 512,
+      "name": "Hillston"
+    },
+    "IDR942": {
+      "radar_id": "94",
+      "radius_km": 256,
+      "name": "Hillston"
+    },
+    "IDR943": {
+      "radar_id": "94",
+      "radius_km": 128,
+      "name": "Hillston"
+    },
+    "IDR944": {
+      "radar_id": "94",
+      "radius_km": 64,
+      "name": "Hillston"
+    },
+    "IDR951": {
+      "radar_id": "95",
+      "radius_km": 512,
+      "name": "Rainbow (Wimmera)"
+    },
+    "IDR952": {
+      "radar_id": "95",
+      "radius_km": 256,
+      "name": "Rainbow (Wimmera)"
+    },
+    "IDR953": {
+      "radar_id": "95",
+      "radius_km": 128,
+      "name": "Rainbow (Wimmera)"
+    },
+    "IDR954": {
+      "radar_id": "95",
+      "radius_km": 64,
+      "name": "Rainbow (Wimmera)"
+    },
+    "IDR961": {
+      "radar_id": "96",
+      "radius_km": 512,
+      "name": "Yeoval"
+    },
+    "IDR962": {
+      "radar_id": "96",
+      "radius_km": 256,
+      "name": "Yeoval"
+    },
+    "IDR963": {
+      "radar_id": "96",
+      "radius_km": 128,
+      "name": "Yeoval"
+    },
+    "IDR964": {
+      "radar_id": "96",
+      "radius_km": 64,
+      "name": "Yeoval"
+    },
+    "IDR971": {
+      "radar_id": "97",
+      "radius_km": 512,
+      "name": "Mildura"
+    },
+    "IDR972": {
+      "radar_id": "97",
+      "radius_km": 256,
+      "name": "Mildura"
+    },
+    "IDR973": {
+      "radar_id": "97",
+      "radius_km": 128,
+      "name": "Mildura"
+    },
+    "IDR974": {
+      "radar_id": "97",
+      "radius_km": 64,
+      "name": "Mildura"
+    },
+    "IDR981": {
+      "radar_id": "98",
+      "radius_km": 512,
+      "name": "Taroom"
+    },
+    "IDR982": {
+      "radar_id": "98",
+      "radius_km": 256,
+      "name": "Taroom"
+    },
+    "IDR983": {
+      "radar_id": "98",
+      "radius_km": 128,
+      "name": "Taroom"
+    },
+    "IDR984": {
+      "radar_id": "98",
+      "radius_km": 64,
+      "name": "Taroom"
+    },
+    "IDR1061": {
+      "radar_id": "106",
+      "radius_km": 512,
+      "name": "Townsville"
+    },
+    "IDR1062": {
+      "radar_id": "106",
+      "radius_km": 256,
+      "name": "Townsville"
+    },
+    "IDR1063": {
+      "radar_id": "106",
+      "radius_km": 128,
+      "name": "Townsville"
+    },
+    "IDR1064": {
+      "radar_id": "106",
+      "radius_km": 64,
+      "name": "Townsville"
+    },
+    "IDR1071": {
+      "radar_id": "107",
+      "radius_km": 512,
+      "name": "Richmond"
+    },
+    "IDR1072": {
+      "radar_id": "107",
+      "radius_km": 256,
+      "name": "Richmond"
+    },
+    "IDR1073": {
+      "radar_id": "107",
+      "radius_km": 128,
+      "name": "Richmond"
+    },
+    "IDR1074": {
+      "radar_id": "107",
+      "radius_km": 64,
+      "name": "Richmond"
+    },
+    "IDR1081": {
+      "radar_id": "108",
+      "radius_km": 512,
+      "name": "Toowoomba"
+    },
+    "IDR1082": {
+      "radar_id": "108",
+      "radius_km": 256,
+      "name": "Toowoomba"
+    },
+    "IDR1083": {
+      "radar_id": "108",
+      "radius_km": 128,
+      "name": "Toowoomba"
+    },
+    "IDR1084": {
+      "radar_id": "108",
+      "radius_km": 64,
+      "name": "Toowoomba"
+    },
+    "IDR1111": {
+      "radar_id": "111",
+      "radius_km": 512,
+      "name": "Karratha"
+    },
+    "IDR1112": {
+      "radar_id": "111",
+      "radius_km": 256,
+      "name": "Karratha"
+    },
+    "IDR1113": {
+      "radar_id": "111",
+      "radius_km": 128,
+      "name": "Karratha"
+    },
+    "IDR1114": {
+      "radar_id": "111",
+      "radius_km": 64,
+      "name": "Karratha"
+    },
+    "IDR1121": {
+      "radar_id": "112",
+      "radius_km": 512,
+      "name": "Gove"
+    },
+    "IDR1122": {
+      "radar_id": "112",
+      "radius_km": 256,
+      "name": "Gove"
+    },
+    "IDR1123": {
+      "radar_id": "112",
+      "radius_km": 128,
+      "name": "Gove"
+    },
+    "IDR1124": {
+      "radar_id": "112",
+      "radius_km": 64,
+      "name": "Gove"
+    },
+    "IDR1141": {
+      "radar_id": "114",
+      "radius_km": 512,
+      "name": "Carnarvon"
+    },
+    "IDR1142": {
+      "radar_id": "114",
+      "radius_km": 256,
+      "name": "Carnarvon"
+    },
+    "IDR1143": {
+      "radar_id": "114",
+      "radius_km": 128,
+      "name": "Carnarvon"
+    },
+    "IDR1144": {
+      "radar_id": "114",
+      "radius_km": 64,
+      "name": "Carnarvon"
+    }
+  }
+}

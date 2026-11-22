@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "BOM radar station imagery",
+        "description": "Fetch BOM's single-station radar images from its anonymous FTP service for every BOM Radar Card on this Home Assistant server. Set this up once: each card chooses its own station and range, and only the stations your dashboards are showing are downloaded."
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach BOM's FTP service. Check that Home Assistant can make outbound FTP connections (port 21 and passive data ports), then try again.",
+      "no_frames": "BOM's FTP service is reachable but lists no current station frames. Try again later."
+    },
+    "abort": {
+      "already_configured": "BOM radar station imagery is already set up. Each card chooses its own station and range.",
+      "single_instance_allowed": "BOM radar station imagery is already set up. Each card chooses its own station and range."
+    }
+  }
+}

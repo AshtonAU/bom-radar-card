@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Added
+
+- Add a searchable radar picker (`radar_station`, **Map → Radar view → National
+  map**) to start and recenter on any of 68 BOM radars, and optional distance
+  rings (`show_range_rings`). Search by station or place name, state, radar
+  number or product ID. The selected site is labelled as the national mosaic,
+  the home marker stays at home, and neither option adds network requests.
+  Retired Dampier is no longer listed; a saved retired or unknown site opens at
+  the custom centre or home location with an explanation in the editor.
+- Add optional station radar imagery (`station_product`, **Map → Radar view →
+  Station radar**): any radar's own BOM rain product at 512, 256, 128 or 64 km
+  where BOM offers it (253 products across 68 radars), at its native square
+  aspect ratio with BOM's range rings and place names and playback by issued
+  times. New selections default to 128 km, and a range picker lists only that
+  radar's ranges. Existing `station_product: IDR043` cards are unchanged. It is
+  delivered by the new optional BOM Radar Station integration (`companion/`),
+  set up once per Home Assistant server, which fetches only the products cards
+  are showing from BOM's anonymous FTP service and serves them through
+  authenticated Home Assistant endpoints. When station imagery is missing or
+  stale, the card keeps the last station frame while it prepares the national
+  mosaic, labels the fallback with the station and range, and returns only after
+  a fresh station frame decodes. A saved station and range are kept through
+  outages, and a manifest for any other station or range is never shown. The
+  fallback is always observed national radar (reflectivity, or rain rate when
+  saved), whatever layer the national map uses; station cards have no layer
+  picker. Startup shows the labelled mosaic if the station is not ready within
+  about 8 seconds, every request to the integration has a deadline, and a
+  request that misses it is abandoned rather than reused. **Play once** plays
+  the complete station sequence. The integration caches only complete, intact
+  images, backs off after a refused login or failed session (holding back other
+  connections meanwhile) and while BOM publishes no current frame, and resets
+  to the normal cadence when fresh imagery returns. The editor no longer
+  reports every station as not publishing when BOM's feed could not be listed.
+
 ### Fixed
 
 - Keep the last complete radar frame on screen through refreshes. Replacement

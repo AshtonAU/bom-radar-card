@@ -1,0 +1,4 @@
+# Companion tests and the catalogue survey script import Pillow, which Home
+# Assistant Core already ships. Keep this at the version of the Home Assistant
+# release being supported (2026.11 ships Pillow 13.0.0).
+Pillow==13.0.0
