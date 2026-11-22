@@ -23,7 +23,9 @@
   authenticated Home Assistant endpoints. When station imagery is missing or
   stale, the card keeps the last station frame while it prepares the national
   mosaic, labels the fallback with the station and range, and returns only after
-  a fresh station frame decodes. A saved station and range are kept through
+  a fresh station frame decodes. A station frame that fails to load is
+  requested again, and overlays BOM updates replace the shown ones once the new
+  set has loaded. A saved station and range are kept through
   outages, and a manifest for any other station or range is never shown. The
   fallback is always observed national radar (reflectivity, or rain rate when
   saved), whatever layer the national map uses; station cards have no layer
