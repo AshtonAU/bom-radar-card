@@ -26,6 +26,7 @@ import {
   FRAME_PENDING,
   FRAME_READY,
   createFrameCommitWaiter,
+  createShiftedTileBounds,
   findNearestReadyFrame,
   findNextPlayableFrame,
   formatDataAge,
@@ -1137,6 +1138,10 @@ const FRAME_STATE_EVENTS = 'tileloadstart tileload tileerror tileunload tileabor
 
 function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}, onFrameStateChange = null) {
   const BomTileLayer = L.TileLayer.extend({
+    ...createShiftedTileBounds(L, (z) => {
+      const offset = getTileOffset(tileMatrixSet, z);
+      return offset ? { x: offset.xShiftPx, y: offset.yShiftPx } : null;
+    }),
     getTileUrl: function(coords) {
       return getBomTileUrlForCoords(layerId, tileMatrixSet, coords, time);
     },
@@ -2547,19 +2552,23 @@ class BomRadarCard extends HTMLElement {
     try {
       await this._refreshData({ throwOnError: true });
     } catch (err) {
-      if (this._config.layer === layerKey) {
-        this._config.layer = hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
-          ? this._committedRadarLayerKey
-          : previousLayer;
-        this._renderTopOverlays();
-        this._syncLayerSwitcherState();
-        this._syncRadarCoverageLayer();
-        this._syncRadarRangeRings();
-        this._buildTimeline();
-        this._updateTimeLabel();
-      }
+      if (this._config.layer === layerKey) this._rollBackLayerSelection(previousLayer);
       console.warn(`BOM Radar Card: Failed to switch to layer "${layerKey}"`, err);
     }
+  }
+
+  // After a failed switch the selection returns to the product on screen, or
+  // to `fallbackLayer` when nothing has displayed yet.
+  _rollBackLayerSelection(fallbackLayer) {
+    this._config.layer = hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
+      ? this._committedRadarLayerKey
+      : fallbackLayer;
+    this._renderTopOverlays();
+    this._syncLayerSwitcherState();
+    this._syncRadarCoverageLayer();
+    this._syncRadarRangeRings();
+    this._buildTimeline();
+    this._updateTimeLabel();
   }
 
   async _loadRadarData(
@@ -3205,7 +3214,13 @@ class BomRadarCard extends HTMLElement {
       const result = await this._prepareRadarFrames(
         this._L, layerConfig, this._timestamps, this._currentFrame, layerKey, isCurrent, 'rebuild',
       );
-      if (result.status === 'ready') this._commitRadarFrames(result.batch, result.index);
+      if (result.status === 'ready') {
+        // Playback or a frame selection may have moved on while the rebuilt
+        // frames loaded. They share the committed timestamps, so keep the
+        // displayed frame, or the nearest one the rebuild can already show.
+        const nearest = findNearestReadyFrame(result.batch.layers.map(getLayerFrameState), this._currentFrame);
+        this._commitRadarFrames(result.batch, nearest >= 0 ? nearest : result.index);
+      }
     } catch (error) {
       console.warn('BOM Radar Card: Failed to rebuild radar frames after zoom', error);
     }
@@ -3216,22 +3231,32 @@ class BomRadarCard extends HTMLElement {
     const refreshToken = this._initToken;
     const radarLoadToken = ++this._radarLoadToken;
     const refreshLayer = this._getMosaicLayerKey();
+    const isCurrent = () => (
+      this._isCurrentInit(refreshToken) &&
+      this._radarLoadToken === radarLoadToken &&
+      this._map &&
+      this._getMosaicLayerKey() === refreshLayer
+    );
 
     // The committed frames keep playing while the replacement is prepared.
     try {
       await this._loadRadarData(this._L, refreshToken, radarLoadToken);
     } catch (err) {
       if (throwOnError) throw err;
-      console.warn('BOM Radar Card: Refresh failed', err);
+      // A timed refresh during a product switch loads the new selection and
+      // supersedes the switch's own load, so it settles the switch: a target
+      // that cannot load returns the selection to the product on screen.
+      // A station card's refresh loads its observed fallback product, which
+      // is the product on screen, so its saved layer is never rolled back.
+      const committedLayer = this._committedRadarLayerKey;
+      if (isCurrent() && hasOwnKey(BOM_LAYERS, committedLayer) && committedLayer !== refreshLayer) {
+        this._rollBackLayerSelection(committedLayer);
+        console.warn(`BOM Radar Card: Failed to switch to layer "${refreshLayer}"`, err);
+      } else {
+        console.warn('BOM Radar Card: Refresh failed', err);
+      }
     } finally {
-      if (
-        this._playing &&
-        this._isCurrentInit(refreshToken) &&
-        this._radarLoadToken === radarLoadToken &&
-        this._map &&
-        this._timestamps.length &&
-        this._getMosaicLayerKey() === refreshLayer
-      ) {
+      if (this._playing && isCurrent() && this._timestamps.length) {
         this._startAnimation();
       }
     }

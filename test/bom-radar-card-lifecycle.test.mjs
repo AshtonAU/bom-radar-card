@@ -26,6 +26,8 @@ async function buildLifecycleBundle() {
         return `
           const leaflet = globalThis.__leafletTestDouble;
           export const TileLayer = leaflet.TileLayer;
+          export const point = (...args) => leaflet.point(...args);
+          export const bounds = (...args) => leaflet.bounds(...args);
           export const DomUtil = leaflet.DomUtil;
           export const DomEvent = leaflet.DomEvent;
           export const map = (...args) => leaflet.map(...args);
@@ -677,6 +679,8 @@ function createLeafletDouble(document, renderControlContainers = false) {
   // real Leaflet.
   const TILE_SIZE = 256;
   const KEEP_BUFFER = 2;
+  const fakePoint = (x, y) => ({ x, y, subtract: (other) => fakePoint(x - other.x, y - other.y) });
+  const fakeBounds = (min, max) => ({ min, max });
 
   class FakeTileLayer {
     constructor(url = '', options = {}) {
@@ -688,12 +692,16 @@ function createLeafletDouble(document, renderControlContainers = false) {
       this._fakeRange = null;
     }
 
+    // The view lies inside the simulated tile range with half a tile to spare
+    // on every side, so the card's shift of under half a tile for BOM's grid
+    // offset maps it back onto exactly that range.
     _getTiledPixelBounds() {
       const range = this._fakeRange;
-      return {
-        min: { x: range.min.x * TILE_SIZE, y: range.min.y * TILE_SIZE },
-        max: { x: (range.max.x + 1) * TILE_SIZE, y: (range.max.y + 1) * TILE_SIZE },
-      };
+      const inset = TILE_SIZE / 2;
+      return fakeBounds(
+        fakePoint(range.min.x * TILE_SIZE + inset, range.min.y * TILE_SIZE + inset),
+        fakePoint((range.max.x + 1) * TILE_SIZE - inset, (range.max.y + 1) * TILE_SIZE - inset),
+      );
     }
 
     _pxBoundsToTileRange(bounds) {
@@ -817,7 +825,10 @@ function createLeafletDouble(document, renderControlContainers = false) {
       if (state.tileLayerThrows) throw new Error('tile layer failed');
       return new FakeTileLayer(url, options);
     },
+    point: fakePoint,
+    bounds: fakeBounds,
     TileLayer: {
+      prototype: FakeTileLayer.prototype,
       extend(prototype) {
         class ExtendedTileLayer extends FakeTileLayer {}
         Object.assign(ExtendedTileLayer.prototype, prototype);
@@ -3683,6 +3694,36 @@ test('range rings follow zoom and committed layer, replacing old groups and clea
   assert.equal(card._radarRangeLayer, null);
 });
 
+test('a failed switch made before any imagery displays restores the range rings of the restored product', async () => {
+  const control = { mode: 'fail', held: [] };
+  const harness = createHarness({
+    tileResponder: () => (control.mode === 'fail' ? false : new Promise((resolve) => control.held.push(resolve))),
+  });
+  const card = new harness.Card();
+  card.setConfig(issueConfig({ radar_station: '4', show_range_rings: true }));
+  card.hass = issueHass();
+  setConnected(card, true);
+  await failTilesThroughRetry(harness, 18);
+  await flushUntil(() => radarStatus(card)?.dataset.state === 'unavailable');
+  card._map.setZoom(8);
+  assert.ok(card._radarRangeLayer, 'rings mark the selected radar on reflectivity');
+
+  // A zoom during the switch re-syncs the rings with the pending forecast
+  // layer, which carries none. The switch then fails.
+  control.mode = 'hold';
+  const switchToTemperature = card._setLayer('air_temperature');
+  await flushUntil(() => control.held.length > 0, 'temperature tiles were not requested');
+  card._map.setZoom(7);
+  assert.equal(card._radarRangeLayer, null);
+  control.mode = 'fail';
+  control.held.splice(0).forEach((resolve) => resolve(false));
+  await failTilesThroughRetry(harness, 18);
+  await switchToTemperature;
+  assert.equal(card._config.layer, 'reflectivity');
+  assert.ok(card._radarRangeLayer, 'the rings return with the restored selection');
+  setConnected(card, false);
+});
+
 const ringRadii = (card) => (card._radarRangeLayer?.layers ?? [])
   .filter((layer) => layer.options.radius).map((layer) => layer.options.radius);
 const stationLabel = (card) => (card._radarRangeLayer?.layers ?? [])
@@ -4068,6 +4109,146 @@ test('a layer switch with tile requests in flight is discarded when the user swi
   assert.ok(rainRateLayers.every((layer) => !card._map.hasLayer(layer)), 'late tiles cannot commit');
   assert.equal(radarFrameLayers(card).length, card._timestamps.length);
   assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /Air temperature/);
+  setConnected(card, false);
+});
+
+// --- A product switch overlapping the five-minute refresh -------------------
+
+function runFiveMinuteRefresh(harness) {
+  const timer = [...harness.scheduler.intervals.values()].find((candidate) => candidate.delay === 300000);
+  assert.ok(timer, 'expected the five-minute refresh timer');
+  return timer.callback();
+}
+
+function createProductTileHarness(productKey) {
+  const control = { mode: 'ok', held: [] };
+  const harness = createHarness({
+    tileResponder: (url) => {
+      if (!url.includes(BOM_LAYERS[productKey].id) || control.mode === 'ok') return true;
+      if (control.mode === 'fail') return false;
+      return new Promise((resolve) => control.held.push(resolve));
+    },
+  });
+  return { harness, control };
+}
+
+// The selection the next refresh loads, the product on screen, its picker
+// state, label and imagery must all name the same product.
+function assertShowsProduct(card, layerKey) {
+  const { id, name } = BOM_LAYERS[layerKey];
+  assert.equal(card._config.layer, layerKey, 'selected product');
+  assert.equal(card._committedRadarLayerKey, layerKey, 'displayed product');
+  assert.ok(card._radarLayers.every((layer) => layer.getTileUrl({ z: 0, x: 1, y: 0 }).includes(id)), 'displayed imagery');
+  assert.equal(card._layerSwitcher.button.title, `Weather layer: ${name}`);
+  const pressed = card._layerSwitcher.panel.querySelectorAll('.bom-layer-option')
+    .filter((option) => option.getAttribute('aria-pressed') === 'true')
+    .map((option) => option.dataset.layer);
+  assert.deepEqual(pressed, [layerKey], 'picker selection');
+  assert.ok(card.shadowRoot.querySelector('.layer-badge').innerHTML.includes(name), 'layer badge');
+  assert.equal(card._radarLayers[card._currentFrame].opacity, 0.7, 'a displayed frame is visible');
+}
+
+test('a refresh that takes over a pending switch rolls an unavailable target back to the displayed product', async () => {
+  const { harness, control } = createProductTileHarness('rain_rate');
+  const card = await initializeCard(harness, issueConfig({ show_layer_label: true, show_layer_switcher: true }));
+  const reflectivityLayers = [...card._radarLayers];
+  const reflectivityLabel = timeLabel(card);
+
+  control.mode = 'hold';
+  const switchToRainRate = card._setLayer('rain_rate');
+  await flushUntil(() => control.held.length === 18, 'rain-rate tiles were not requested');
+
+  // The refresh timer fires mid-switch. It loads the selected product,
+  // superseding the switch's own load, and rain-rate imagery is unavailable.
+  control.mode = 'fail';
+  const refresh = runFiveMinuteRefresh(harness);
+  await switchToRainRate;
+  await failTilesThroughRetry(harness, 18);
+  await refresh;
+  control.held.splice(0).forEach((resolve) => resolve(true));
+  await drainMicrotasks();
+  assertShowsProduct(card, 'reflectivity');
+  assert.ok(card._radarLayers.every((layer, index) => layer === reflectivityLayers[index]));
+  assert.equal(radarFrameLayers(card).length, 9, 'no rain-rate frames remain mounted');
+  assert.equal(timeLabel(card), reflectivityLabel);
+  assert.equal(radarStatus(card), null, 'the displayed product has not failed a refresh');
+  assert.equal(card._playing, true);
+  assert.ok(harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500),
+    'playback of the displayed product continues');
+  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /Failed to switch to layer "rain_rate"/);
+
+  // The next tick refreshes the product on screen, not the failed target.
+  setClockOffset(harness, 5 * 60_000);
+  const requestsBeforeTick = harness.tileRequests.length;
+  await runFiveMinuteRefresh(harness);
+  const tickRequests = harness.tileRequests.slice(requestsBeforeTick);
+  assert.ok(tickRequests.length > 0);
+  assert.ok(tickRequests.every(({ url }) => url.includes(BOM_LAYERS.reflectivity.id)));
+  assertShowsProduct(card, 'reflectivity');
+  assert.equal(radarStatus(card), null);
+
+  // Choosing the product again is a fresh attempt, not ignored as selected.
+  control.mode = 'ok';
+  await card._setLayer('rain_rate');
+  assertShowsProduct(card, 'rain_rate');
+  assert.equal(radarStatus(card), null);
+  setConnected(card, false);
+});
+
+for (const supersedingLayer of ['air_temperature', 'reflectivity']) {
+  test(`choosing ${supersedingLayer} while a refresh-owned switch is pending wins over its late failure`, async () => {
+    const { harness, control } = createProductTileHarness('rain_rate');
+    const card = await initializeCard(harness, issueConfig({ show_layer_label: true, show_layer_switcher: true }));
+    const reflectivityLayers = [...card._radarLayers];
+
+    control.mode = 'hold';
+    const switchToRainRate = card._setLayer('rain_rate');
+    await flushUntil(() => control.held.length === 18, 'rain-rate tiles were not requested');
+    const refresh = runFiveMinuteRefresh(harness);
+    await flushUntil(() => control.held.length === 36, 'the refresh did not request rain-rate tiles');
+
+    await card._setLayer(supersedingLayer);
+    assertShowsProduct(card, supersedingLayer);
+    assert.ok(card._radarLayers.every((layer) => !reflectivityLayers.includes(layer)), 'the chosen product loaded afresh');
+    const chosenLayers = [...card._radarLayers];
+
+    // Both superseded rain-rate loads now fail late.
+    control.held.splice(0).forEach((resolve) => resolve(false));
+    await Promise.all([switchToRainRate, refresh]);
+    await drainMicrotasks();
+
+    assertShowsProduct(card, supersedingLayer);
+    assert.ok(card._radarLayers.every((layer, index) => layer === chosenLayers[index]));
+    assert.equal(radarFrameLayers(card).length, chosenLayers.length, 'no rain-rate frames remain mounted');
+    assert.equal(radarStatus(card), null);
+    setConnected(card, false);
+  });
+}
+
+test('a switch to an unavailable product during a pending refresh keeps the refreshed product selected', async () => {
+  const { harness, control } = createProductTileHarness('reflectivity');
+  const card = await initializeCard(harness, issueConfig({ show_layer_label: true, show_layer_switcher: true }));
+  const reflectivityLayers = [...card._radarLayers];
+
+  control.mode = 'hold';
+  const refresh = runFiveMinuteRefresh(harness);
+  await flushUntil(() => control.held.length === 18, 'reflectivity refresh tiles were not requested');
+
+  harness.document.tileResponder = (url) => !url.includes(BOM_LAYERS.rain_rate.id);
+  await (async () => {
+    const switchToRainRate = card._setLayer('rain_rate');
+    await failTilesThroughRetry(harness, 18);
+    await switchToRainRate;
+  })();
+  control.held.splice(0).forEach((resolve) => resolve(true));
+  await refresh;
+  await drainMicrotasks();
+
+  assertShowsProduct(card, 'reflectivity');
+  assert.ok(card._radarLayers.every((layer, index) => layer === reflectivityLayers[index]));
+  assert.equal(radarFrameLayers(card).length, 9);
+  assert.equal(radarStatus(card), null);
+  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /Failed to switch to layer "rain_rate"/);
   setConnected(card, false);
 });
 
@@ -5019,6 +5200,42 @@ test('a stale station feed falls back to observed radar even when a forecast lay
   setConnected(card, false);
 });
 
+test('a failed refresh of a station card\'s fallback never rolls back its saved national layer', async () => {
+  const { harness, control } = createProductTileHarness('reflectivity');
+  const api = createStationApi();
+  api.missing = true;
+  const card = await initializeStationCard(harness, api, stationConfig({
+    layer: 'air_temperature', enabled_layers: ['air_temperature', 'reflectivity'], show_layer_label: true,
+  }));
+  assert.equal(card._committedRadarLayerKey, 'reflectivity');
+  const fallbackLayers = [...card._radarLayers];
+
+  control.mode = 'fail';
+  setClockOffset(harness, 5 * 60_000);
+  const refresh = runFiveMinuteRefresh(harness);
+  await failTilesThroughRetry(harness, 18);
+  await refresh;
+  await drainMicrotasks();
+  assert.equal(card._config.layer, 'air_temperature', 'the saved national layer is untouched');
+  assert.equal(card._committedRadarLayerKey, 'reflectivity');
+  assert.ok(card._radarLayers.every((layer, index) => layer === fallbackLayers[index]), 'the fallback frames stay');
+  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /Refresh failed/);
+  assert.ok(harness.consoleMessages.warn.every(([message]) => !/Failed to switch/.test(String(message))));
+  assert.equal(radarStatus(card).dataset.state, 'stale', 'the fallback is marked not updated');
+
+  // The next tick still refreshes observed radar, and recovers.
+  control.mode = 'ok';
+  setClockOffset(harness, 10 * 60_000);
+  const before = harness.tileRequests.length;
+  await runFiveMinuteRefresh(harness);
+  await flushLong(() => card._radarLayers !== fallbackLayers && radarStatus(card)?.dataset.state !== 'stale',
+    'the fallback did not recover');
+  assert.deepEqual([...tileLayerIds(harness, before)], [BOM_LAYERS.reflectivity.id]);
+  assert.equal(card._config.layer, 'air_temperature');
+  assert.equal(card._committedRadarLayerKey, 'reflectivity');
+  setConnected(card, false);
+});
+
 test('a manifest that never answers cannot hold back startup, and its late reply is ignored', async () => {
   const harness = createHarness();
   const api = createStationApi();
@@ -5226,4 +5443,62 @@ test('editor treats a failed BOM listing as unknown availability, not every stat
   assert.match(editor.shadowRoot.innerHTML, /<option value="128" selected>128 km · not publishing<\/option>/);
   assert.equal(harness.scheduler.activeTimeoutDelays().includes(60_000), false, 'known availability needs no retry');
   editor.disconnectedCallback();
+});
+
+test('weather layers tile the view shifted by the BOM grid offset of their product and zoom', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig());
+  const layer = card._radarLayers[card._currentFrame];
+  const plain = Object.getPrototypeOf(Object.getPrototypeOf(layer))._getTiledPixelBounds.call(layer);
+  const shifted = layer._getTiledPixelBounds();
+  // GoogleMapsCompatible_BoM at z7: tiles sit 0.63 px right of and 34.84 px
+  // above their Leaflet grid slots.
+  assert.ok(Math.abs((plain.min.x - shifted.min.x) - 0.6276) < 1e-3);
+  assert.ok(Math.abs((plain.min.y - shifted.min.y) + 34.8402) < 1e-3);
+  assert.equal(plain.max.y - shifted.max.y, plain.min.y - shifted.min.y);
+  setConnected(card, false);
+});
+
+test('a zoom rebuild keeps the frame playback or a selection reached while it loaded', async () => {
+  let hold = false;
+  const held = [];
+  const harness = createHarness({
+    tileResponder: () => (hold ? new Promise((resolve) => held.push(resolve)) : true),
+  });
+  const card = await initializeCard(harness, issueConfig());
+  const zoomPastNative = async (zoom) => {
+    hold = true;
+    card._map.fire('zoomstart');
+    card._map.options.zoom = zoom;
+    const rebuild = Promise.all(card._map.events.zoomend.map((listener) => listener()));
+    await flushUntil(() => held.length > 0, 'the rebuild requested no tiles');
+    return async () => {
+      hold = false;
+      held.splice(0).forEach((resolve) => resolve(true));
+      await rebuild;
+    };
+  };
+
+  // Playing: the visible frames keep animating while the rebuild loads.
+  const startLayers = card._radarLayers;
+  let finishRebuild = await zoomPastNative(9);
+  runAnimationStep(harness);
+  runAnimationStep(harness);
+  const reached = card._currentFrame;
+  const reachedLabel = timeLabel(card);
+  assert.notEqual(reached, card._timestamps.length - 1, 'playback moved on during the rebuild');
+  await finishRebuild();
+  assert.notEqual(card._radarLayers, startLayers, 'the rebuilt frames were committed');
+  assert.equal(card._currentFrame, reached, 'playback does not jump back to where the rebuild started');
+  assert.equal(timeLabel(card), reachedLabel);
+  assert.deepEqual(card._radarLayers.map((layer) => layer.opacity > 0), card._radarLayers.map((_, index) => index === reached));
+
+  // Paused: a frame chosen while the rebuild loads stays chosen.
+  finishRebuild = await zoomPastNative(7);
+  timeline(card).children[2].click();
+  assert.equal(card._playing, false);
+  await finishRebuild();
+  assert.equal(card._currentFrame, 2, 'the selected frame survives the rebuild');
+  assert.equal(card._radarLayers[2].opacity, 0.7);
+  setConnected(card, false);
 });

@@ -11,6 +11,27 @@ export const FRAME_FAILED = 'failed';
 export const DEFAULT_FRAME_READY_TIMEOUT_MS = 20_000;
 
 /**
+ * GridLayer override for tile images drawn offset from their grid slot, as BOM
+ * tiles are: BOM's tile grid sits a fraction of a tile from Leaflet's, so each
+ * tile is shifted by `getShift(tileZoom)` pixels ({ x, y }, or null for none).
+ * Leaflet chooses tiles from the view's pixel bounds; moving those bounds back
+ * by the same shift makes it request, and `getVisibleTileKeys` count, exactly
+ * the tiles whose images cover the view. Without it a strip at one edge of the
+ * view has no tile and a tile drawn wholly offscreen counts as visible.
+ */
+export function createShiftedTileBounds(L, getShift) {
+  return {
+    _getTiledPixelBounds(center) {
+      const bounds = L.TileLayer.prototype._getTiledPixelBounds.call(this, center);
+      const shift = getShift(this._tileZoom);
+      if (!shift) return bounds;
+      const offset = L.point(shift.x, shift.y);
+      return L.bounds(bounds.min.subtract(offset), bounds.max.subtract(offset));
+    },
+  };
+}
+
+/**
  * Keys of the tiles a Leaflet grid layer needs to cover the visible map, or
  * null when the layer has no tile level for the view.
  *

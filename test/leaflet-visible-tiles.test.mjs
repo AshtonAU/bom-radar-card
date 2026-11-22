@@ -9,6 +9,7 @@ import {
   FRAME_FAILED,
   FRAME_PENDING,
   FRAME_READY,
+  createShiftedTileBounds,
   getFrameStateFromTiles,
   getVisibleTileKeys,
 } from '../src/radar-frames.js';
@@ -130,9 +131,10 @@ function createMap() {
 
 // A weather layer whose tiles the test completes by hand, recording outcomes
 // on the tile element as the card does.
-function addWeatherLayer(map) {
+function addWeatherLayer(map, { shift = null, shiftBounds = Boolean(shift) } = {}) {
   const requests = new Map();
   const WeatherLayer = L.TileLayer.extend({
+    ...(shiftBounds ? createShiftedTileBounds(L, () => shift) : {}),
     createTile(coords, done) {
       const tile = document.createElement('img');
       requests.set(this._tileCoordsToKey(coords), { tile, done });
@@ -210,5 +212,73 @@ test('visible keys follow the tile zoom and are absent before the layer has a vi
   map.removeLayer(weather.layer);
   assert.equal(getVisibleTileKeys(weather.layer), null);
   assert.equal(getVisibleTileKeys(null), null);
+  map.remove();
+});
+
+// BOM's z6 grid offset for the radar products (GoogleMapsCompatible_BoM): each
+// tile image is drawn this many pixels from its Leaflet grid slot.
+const BOM_Z6_SHIFT = { x: -127.686, y: 110.58 };
+
+// Tiles whose drawn image overlaps the view, from Leaflet's own unshifted view
+// bounds at the tile zoom.
+function tilesDrawnOverView(layer, shift) {
+  const view = L.TileLayer.prototype._getTiledPixelBounds.call(layer, layer._map.getCenter());
+  const keys = [];
+  const first = (edge, offset) => Math.floor((edge - offset) / TILE_SIZE) - 1;
+  for (let y = first(view.min.y, shift.y); y * TILE_SIZE + shift.y < view.max.y; y += 1) {
+    for (let x = first(view.min.x, shift.x); x * TILE_SIZE + shift.x < view.max.x; x += 1) {
+      const left = x * TILE_SIZE + shift.x;
+      const top = y * TILE_SIZE + shift.y;
+      if (left + TILE_SIZE > view.min.x && top + TILE_SIZE > view.min.y) keys.push(`${x}:${y}:${layer._tileZoom}`);
+    }
+  }
+  return keys.sort();
+}
+
+test('tiles drawn offset from the grid are requested and counted exactly where they cover the view', () => {
+  const map = createMap();
+  map.setZoom(6, { animate: false });
+  const weather = addWeatherLayer(map, { shift: BOM_Z6_SHIFT });
+  const unshifted = addWeatherLayer(map, { shift: BOM_Z6_SHIFT, shiftBounds: false });
+  let unshiftedMismatches = 0;
+
+  // Step the view across a whole tile in both directions so every edge case
+  // of the half-tile shift is visited.
+  for (let step = 0; step < 16; step += 1) {
+    map.panBy([16, 16], { animate: false });
+    const drawn = tilesDrawnOverView(weather.layer, BOM_Z6_SHIFT);
+    const visible = [...getVisibleTileKeys(weather.layer)].sort();
+    assert.deepEqual(visible, drawn, `step ${step}: the counted tiles are the ones drawn over the view`);
+    for (const key of drawn) {
+      assert.equal(weather.layer._tiles[key]?.current, true, `step ${step}: Leaflet requested ${key}`);
+      if (weather.requests.get(key).tile.dataset.bomTile === undefined) weather.finish(key, TILE_LOADED);
+    }
+    assert.equal(weather.state(), FRAME_READY, `step ${step}: a fully drawn view is a usable frame`);
+    if ([...getVisibleTileKeys(unshifted.layer)].sort().join() !== drawn.join()) unshiftedMismatches += 1;
+  }
+  assert.ok(unshiftedMismatches > 0, 'Leaflet alone tiles the unshifted grid, which misses shifted tiles');
+  map.remove();
+});
+
+test('a failed tile drawn wholly offscreen by the grid shift cannot invalidate the frame', () => {
+  const map = createMap();
+  map.setZoom(6, { animate: false });
+  // Find a view where Leaflet's unshifted range includes a column whose
+  // shifted image lies entirely left of the view.
+  const probe = addWeatherLayer(map, { shift: BOM_Z6_SHIFT, shiftBounds: false });
+  let offscreenKey = null;
+  for (let step = 0; step < 16 && !offscreenKey; step += 1) {
+    map.panBy([16, 0], { animate: false });
+    const drawn = new Set(tilesDrawnOverView(probe.layer, BOM_Z6_SHIFT));
+    offscreenKey = getVisibleTileKeys(probe.layer).find((key) => !drawn.has(key)) ?? null;
+  }
+  assert.ok(offscreenKey, 'some view puts a requested tile wholly offscreen without the shift');
+  for (const key of getVisibleTileKeys(probe.layer)) probe.finish(key, key === offscreenKey ? TILE_FAILED : TILE_LOADED);
+  assert.equal(probe.state(), FRAME_FAILED, 'unshifted bounds let the offscreen failure fail the frame');
+
+  const weather = addWeatherLayer(map, { shift: BOM_Z6_SHIFT });
+  assert.equal(weather.requests.has(offscreenKey), false, 'the offscreen tile is not needed at all');
+  for (const key of getVisibleTileKeys(weather.layer)) weather.finish(key, TILE_LOADED);
+  assert.equal(weather.state(), FRAME_READY);
   map.remove();
 });
