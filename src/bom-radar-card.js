@@ -83,6 +83,7 @@ import {
   createImageAvailabilityProbe,
   createTimestampAvailabilityResolver,
 } from './timestamp-availability.js';
+import { formatLayerTimestamp, getTimePreferences } from './time-format.js';
 import { generateFallbackTimestamps } from './timestamps.js';
 import { getLegendConfig, renderLegendHtml, renderLegendBandsHtml } from './legend.js';
 import { loadUiFont } from './ui-font.js';
@@ -111,6 +112,11 @@ const MAX_DISPLAY_ZOOM = 8;
 const MAX_OVERZOOM_DISPLAY_ZOOM = 10;
 const MAX_MAP_HEIGHT = 4096;
 const MAX_TIMEOUT_DELAY_MS = 2147483647;
+// A card that keeps failing to initialise retries on this schedule instead of
+// on every Home Assistant state update.
+const RADAR_REFRESH_INTERVAL_MS = 300000;
+const INIT_RETRY_BASE_MS = 5000;
+const INIT_RETRY_MAX_MS = 60000;
 const BASEMAP_STYLE_AUTO = 'auto';
 const STARTUP_PLAYBACK_OPTIONS = [
   ['loop', 'Play continuously'],
@@ -526,6 +532,23 @@ function sanitizeAccentColor(value) {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed) ? trimmed : undefined;
+}
+
+// Identifies a normalised config, or null when it cannot be compared.
+function getConfigSignature(config) {
+  try {
+    return JSON.stringify(config);
+  } catch {
+    return null;
+  }
+}
+
+function setIfChanged(target, property, value) {
+  if (target[property] !== value) target[property] = value;
+}
+
+function setAttributeIfChanged(element, name, value) {
+  if (element.getAttribute(name) !== value) element.setAttribute(name, value);
 }
 
 function escapeHtml(value) {
@@ -1065,6 +1088,18 @@ ha-card {
   0% { transform: translate(-50%, -50%) scale(0.8); opacity: 1; }
   100% { transform: translate(-50%, -50%) scale(2); opacity: 0; }
 }
+/* WebKit (Safari, and every browser on iOS) repaints the chrome drawn over the
+   map whenever a weather layer's opacity changes, which playback does on every
+   frame; on a busy dashboard that can show as flickering controls. Giving each
+   overlay its own compositing layer keeps it out of that repaint. Scoped to
+   WebKit so text rendering in other browsers is unchanged. */
+@supports (font: -apple-system-body) {
+  .controls, .layer-badge, .legend-card, .radar-status, .bom-layer-panel, .bom-key-panel,
+  .leaflet-top, .leaflet-bottom {
+    -webkit-transform: translateZ(0);
+    transform: translateZ(0);
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .card-content.is-idle :is(.leaflet-top.leaflet-right, .controls, .layer-badge, .leaflet-control-attribution) { transition: none; }
   .play-btn, .frame-dot::after, .loading-overlay,
@@ -1242,40 +1277,6 @@ class RadarImageryUnavailableError extends Error {
   }
 }
 
-function formatLayerTimestamp(layerConfig, timestampValue) {
-  const time = new Date(timestampValue);
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const stepMinutes = layerConfig?.fallbackStepMinutes || 5;
-  const timeMode = layerConfig?.timeMode || 'past';
-
-  if (stepMinutes >= 1440) {
-    return time.toLocaleDateString('en-AU', {
-      weekday: 'short',
-      day: 'numeric',
-      month: 'short',
-      timeZone,
-    });
-  }
-
-  if (timeMode === 'forecast') {
-    return time.toLocaleString('en-AU', {
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      timeZone,
-    });
-  }
-
-  return time.toLocaleTimeString('en-AU', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone,
-  });
-}
-
-
 const LIGHTNING_PANE = 'bomLightning';
 const LIGHTNING_PANE_Z = 450;
 const LIGHTNING_FRESH_SEC = 30;
@@ -1451,6 +1452,8 @@ class BomRadarCard extends HTMLElement {
     this._timestamps = [];
     this._initialized = false;
     this._updateTimer = null;
+    this._lastRefreshAt = null;
+    this._pageVisibilityHandler = null;
     this._resizeObserver = null;
     this._visibilityObserver = null;
     this._windowResizeHandler = null;
@@ -1468,6 +1471,9 @@ class BomRadarCard extends HTMLElement {
     this._pendingZoomRebuild = false;
     this._previousDisplayZoom = null;
     this._initToken = 0;
+    this._initFailures = 0;
+    this._initRetryTimer = null;
+    this._configSignature = null;
     this._radarLoadToken = 0;
     this._radarRebuildToken = 0;
     // Frame sets being prepared behind the committed (visible) set.
@@ -1503,7 +1509,28 @@ class BomRadarCard extends HTMLElement {
 
   _initIfReady() {
     if (!this.isConnected || this._initialized || this._map || !this._hass || !this._hasConfig()) return;
+    if (this._initRetryTimer !== null) return;
     this._init();
+  }
+
+  _clearInitRetry() {
+    if (this._initRetryTimer !== null) clearTimeout(this._initRetryTimer);
+    this._initRetryTimer = null;
+    this._initFailures = 0;
+  }
+
+  // The first failure is retried by the next Home Assistant update, as a
+  // transient startup problem usually clears at once. Repeated failures wait
+  // progressively longer, so a card that cannot start does not rebuild itself
+  // on every state change.
+  _scheduleInitRetry() {
+    this._initFailures += 1;
+    if (this._initFailures < 2) return;
+    const delay = Math.min(INIT_RETRY_MAX_MS, INIT_RETRY_BASE_MS * 2 ** (this._initFailures - 2));
+    this._initRetryTimer = setTimeout(() => {
+      this._initRetryTimer = null;
+      this._initIfReady();
+    }, delay);
   }
 
   _isCurrentInit(initToken) {
@@ -1572,7 +1599,7 @@ class BomRadarCard extends HTMLElement {
     const activeLayer = enabledLayers.includes(config.layer) ? config.layer : enabledLayers[0] || 'reflectivity';
     const allowOverzoom = config.allow_overzoom === true;
     const maxDisplayZoom = getConfiguredMaxDisplayZoom({ allow_overzoom: allowOverzoom });
-    this._config = {
+    const nextConfig = {
       radar_station: station?.id ?? null,
       station_product: stationProduct?.id ?? null,
       station_product_unsupported: stationProductValue && !stationProduct ? stationProductValue : null,
@@ -1624,6 +1651,15 @@ class BomRadarCard extends HTMLElement {
       lightning_pulse: config.lightning_pulse !== false,
       lightning_dot_size: clampNumber(config.lightning_dot_size, 5, 2, 12),
     };
+    // Templating and layout cards can set the same config again on every state
+    // change. Rebuilding the map for it would reload every frame and flash the
+    // card, and would discard a layer chosen from the picker.
+    const signature = getConfigSignature(nextConfig);
+    if (signature !== null && signature === this._configSignature && (this._initialized || this._map)) return;
+    this._configSignature = signature;
+    this._config = nextConfig;
+    // A new config is a fresh start for a card that could not initialise.
+    this._clearInitRetry();
     syncUiTheme(this, this._hass, undefined, this._config.ui_theme);
     if (this._initialized || this._map) {
       this._restart({ resetPlayback });
@@ -1729,6 +1765,7 @@ class BomRadarCard extends HTMLElement {
         return;
       }
       this._setupAutoHideControls();
+      this._initFailures = 0;
       // Fade out loading overlay
       const loading = this.shadowRoot.getElementById('loading');
       if (loading) {
@@ -1744,6 +1781,7 @@ class BomRadarCard extends HTMLElement {
       if (loading) {
         loading.innerHTML = `<div class="error-text">Failed to load BOM weather data</div>`;
       }
+      this._scheduleInitRetry();
     }
   }
 
@@ -1862,10 +1900,15 @@ class BomRadarCard extends HTMLElement {
     if (this._playing) this._startAnimation();
 
     // Auto-refresh every 5 minutes
-    this._updateTimer = setInterval(() => this._scheduledRefresh(), 300000);
+    this._lastRefreshAt = Date.now();
+    this._updateTimer = setInterval(() => this._scheduledRefresh(), RADAR_REFRESH_INTERVAL_MS);
     if (this._getStationProduct()) {
-      this._stationTimer = setInterval(() => this._refreshStation(), STATION_POLL_MS);
+      this._stationTimer = setInterval(
+        () => (this._isPageHidden() ? undefined : this._refreshStation()), STATION_POLL_MS,
+      );
     }
+    this._pageVisibilityHandler = () => this._handlePageVisibilityChange();
+    this.ownerDocument?.addEventListener?.('visibilitychange', this._pageVisibilityHandler);
 
     // Pause animation during map interaction
     this._map.on('movestart', () => {
@@ -2732,10 +2775,35 @@ class BomRadarCard extends HTMLElement {
   }
 
   _scheduledRefresh() {
+    // Nobody is looking at a hidden page (a background tab, a phone app in the
+    // background, a tablet with its screen off). Skip the download; the card
+    // catches up as soon as the page is shown again.
+    if (this._isPageHidden()) return undefined;
+    this._lastRefreshAt = Date.now();
     // Current station imagery is refreshed by its own poll; the mosaic is
     // prepared only when the station falls back.
     if (this._committedSource === 'station') return undefined;
     return this._refreshData();
+  }
+
+  _isPageHidden() {
+    return this.ownerDocument?.visibilityState === 'hidden';
+  }
+
+  // Playback stops while the page is hidden. On return it resumes, and imagery
+  // that missed a refresh is updated straight away rather than at the next
+  // five-minute tick, so a reopened dashboard never sits on old radar.
+  _handlePageVisibilityChange() {
+    if (!this._map) return;
+    if (this._isPageHidden()) {
+      this._stopAnimation();
+      return;
+    }
+    if (this._playing) this._startAnimation();
+    if (this._getStationProduct()) this._refreshStation();
+    if (this._lastRefreshAt === null || Date.now() - this._lastRefreshAt >= RADAR_REFRESH_INTERVAL_MS) {
+      this._scheduledRefresh();
+    }
   }
 
   _disposeStationScene() {
@@ -3340,6 +3408,7 @@ class BomRadarCard extends HTMLElement {
     const timeline = this.shadowRoot.getElementById('timeline');
     if (!timeline) return;
     const layerConfig = this._getDisplayedLayerConfig();
+    const preferences = getTimePreferences(this._hass);
     const states = this._getFrameStates();
     // Rebuilt timelines may briefly hold a different count of dots; only
     // dots backed by a committed frame are described.
@@ -3347,14 +3416,18 @@ class BomRadarCard extends HTMLElement {
       if (!this._timestamps[i]) return;
       const unavailable = states[i] === FRAME_FAILED;
       const pending = states[i] === FRAME_PENDING;
-      dot.className = 'frame-dot' + (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '') +
-        (unavailable ? ' unavailable' : pending ? ' pending' : '');
-      dot.setAttribute('aria-pressed', String(i === this._currentFrame));
+      const time = formatLayerTimestamp(layerConfig, this._timestamps[i], preferences);
+      // This runs on every animation frame. Writing only what changed keeps a
+      // playing card from restyling its whole timeline several times a second.
+      setIfChanged(dot, 'className', 'frame-dot' +
+        (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '') +
+        (unavailable ? ' unavailable' : pending ? ' pending' : ''));
+      setAttributeIfChanged(dot, 'aria-pressed', String(i === this._currentFrame));
       // aria-disabled rather than `disabled` keeps a focused dot focused while
       // its frame loads, so keyboard users do not lose their place.
-      dot.setAttribute('aria-disabled', String(unavailable || pending));
-      const time = formatLayerTimestamp(layerConfig, this._timestamps[i]);
-      dot.setAttribute('aria-label', unavailable ? `${time} unavailable` : pending ? `${time} loading` : `Show ${time}`);
+      setAttributeIfChanged(dot, 'aria-disabled', String(unavailable || pending));
+      setAttributeIfChanged(dot, 'aria-label',
+        unavailable ? `${time} unavailable` : pending ? `${time} loading` : `Show ${time}`);
     });
   }
 
@@ -3362,14 +3435,19 @@ class BomRadarCard extends HTMLElement {
     const label = this.shadowRoot.getElementById('time-label');
     if (!label || !this._timestamps[this._currentFrame]) return;
 
-    const layerConfig = this._getDisplayedLayerConfig();
-    label.textContent = formatLayerTimestamp(layerConfig, this._timestamps[this._currentFrame]);
+    setIfChanged(label, 'textContent', formatLayerTimestamp(
+      this._getDisplayedLayerConfig(), this._timestamps[this._currentFrame], getTimePreferences(this._hass),
+    ));
     // Keep a visible data age current while it is shown.
     if (this.shadowRoot.querySelector('.radar-status')) this._syncRadarStatus();
   }
 
   _startAnimation() {
     if (!this._playing || !this._timestamps.length || !this._radarLayers.length) return;
+    if (this._isPageHidden()) {
+      this._stopAnimation();
+      return;
+    }
 
     this._stopAnimation();
     // Frames that are still loading are skipped; failed frames never play.
@@ -3430,6 +3508,11 @@ class BomRadarCard extends HTMLElement {
       clearInterval(this._updateTimer);
       this._updateTimer = null;
     }
+    if (this._pageVisibilityHandler) {
+      this.ownerDocument?.removeEventListener?.('visibilitychange', this._pageVisibilityHandler);
+      this._pageVisibilityHandler = null;
+    }
+    this._lastRefreshAt = null;
     if (this._stationTimer) {
       clearInterval(this._stationTimer);
       this._stationTimer = null;
@@ -3494,6 +3577,7 @@ class BomRadarCard extends HTMLElement {
     this._stopThemeObserver?.();
     this._stopThemeObserver = null;
     this._initToken += 1;
+    this._clearInitRetry();
     this._cleanupMap();
     this._initialized = false;
   }

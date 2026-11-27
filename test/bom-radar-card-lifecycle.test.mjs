@@ -5502,3 +5502,179 @@ test('a zoom rebuild keeps the frame playback or a selection reached while it lo
   assert.equal(card._radarLayers[2].opacity, 0.7);
   setConnected(card, false);
 });
+
+test('setting an unchanged config again keeps the map, playback and a layer chosen from the picker', async () => {
+  const harness = createHarness();
+  const pickerConfig = () => issueConfig({ show_layer_switcher: true, show_layer_label: true });
+  const card = await initializeCard(harness, pickerConfig());
+  const map = card._map;
+  await card._setLayer('rain_rate');
+  assertShowsProduct(card, 'rain_rate');
+  const frames = [...card._radarLayers];
+  const requests = harness.tileRequests.length;
+
+  // Templating and layout cards re-send the same config on state changes.
+  card.setConfig(pickerConfig());
+  card.setConfig({ ...pickerConfig() });
+  await drainMicrotasks();
+
+  assert.equal(harness.leafletState.maps.length, 1, 'the map is not rebuilt');
+  assert.equal(card._map, map);
+  assert.equal(map.removed, false);
+  assert.ok(card._radarLayers.length === frames.length && card._radarLayers.every((layer, index) => layer === frames[index]),
+    'the committed frames stay on screen');
+  assert.equal(harness.tileRequests.length, requests, 'no weather tile is requested again');
+  assertShowsProduct(card, 'rain_rate');
+
+  // A real change still restarts the card with the new settings.
+  card.setConfig({ ...pickerConfig(), map_height: 500 });
+  await flushUntil(() => harness.leafletState.maps.length === 2 && timeline(card)?.children.length === 9);
+  assert.equal(map.removed, true);
+  assert.equal(card.shadowRoot.getElementById('map').style.height, '500px');
+  setConnected(card, false);
+});
+
+test('a card that keeps failing to start retries on a growing delay, not on every state update', async () => {
+  const harness = createHarness({ tileLayerThrows: true });
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  setConnected(card, true);
+  const failed = () => harness.consoleMessages.error.length;
+
+  card.hass = issueHass();
+  await flushUntil(() => failed() === 1, 'the first start fails');
+  // The first failure is retried by the next Home Assistant update.
+  card.hass = issueHass();
+  await flushUntil(() => failed() === 2, 'the next update retries once');
+  assert.equal(harness.leafletState.maps.length, 2);
+
+  // Further state updates no longer rebuild the card.
+  for (let update = 0; update < 25; update += 1) card.hass = issueHass();
+  await drainMicrotasks();
+  assert.equal(harness.leafletState.maps.length, 2, 'state updates do not restart a failing card');
+  assert.equal(failed(), 2);
+  assert.deepEqual(harness.scheduler.activeTimeoutDelays().filter((delay) => delay >= 5000), [5000]);
+
+  harness.scheduler.runNextTimeout(5000);
+  await flushUntil(() => failed() === 3, 'the scheduled retry runs');
+  assert.deepEqual(harness.scheduler.activeTimeoutDelays().filter((delay) => delay >= 5000), [10000],
+    'each further failure waits longer');
+
+  // Once the cause clears, the scheduled retry starts the card normally.
+  harness.leafletState.tileLayerThrows = false;
+  harness.scheduler.runNextTimeout(10000);
+  await flushUntil(() => timeline(card)?.children.length === 9);
+  assert.equal(card.shadowRoot.getElementById('loading').classList.contains('hidden'), true);
+  assert.equal(failed(), 3);
+  setConnected(card, false);
+});
+
+test('a pending start retry is dropped when the card is removed or reconfigured', async () => {
+  const harness = createHarness({ tileLayerThrows: true });
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  setConnected(card, true);
+  card.hass = issueHass();
+  await flushUntil(() => harness.consoleMessages.error.length === 1);
+  card.hass = issueHass();
+  await flushUntil(() => harness.consoleMessages.error.length === 2);
+  assert.ok(harness.scheduler.activeTimeoutDelays().includes(5000));
+
+  // A changed config is a fresh start: it is tried at once.
+  harness.leafletState.tileLayerThrows = false;
+  card.setConfig(issueConfig({ map_height: 320 }));
+  await flushUntil(() => timeline(card)?.children.length === 9);
+  assert.ok(!harness.scheduler.activeTimeoutDelays().includes(5000), 'the old retry is cancelled');
+
+  setConnected(card, false);
+  assert.ok(!harness.scheduler.activeTimeoutDelays().some((delay) => delay >= 5000));
+});
+
+function setPageVisibility(harness, state) {
+  harness.document.visibilityState = state;
+  harness.document.dispatchEvent({ type: 'visibilitychange' });
+}
+
+test('a hidden page stops playback and skips refreshes, then catches up when shown again', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig());
+  const playbackTimers = () => harness.scheduler.activeTimeoutDelays().filter((delay) => delay === 500 || delay === 1500);
+  assert.equal(playbackTimers().length, 1);
+
+  setPageVisibility(harness, 'hidden');
+  assert.equal(playbackTimers().length, 0, 'no frame timer runs while hidden');
+  assert.equal(card._playing, true, 'the play state itself is kept');
+
+  const requests = harness.tileRequests.length;
+  await runFiveMinuteRefresh(harness);
+  await drainMicrotasks();
+  assert.equal(harness.tileRequests.length, requests, 'a hidden page downloads nothing');
+  assert.equal(playbackTimers().length, 0, 'nothing restarts playback while hidden');
+
+  // Shown again within five minutes of the last refresh: playback resumes,
+  // and the imagery on screen is still current.
+  setPageVisibility(harness, 'visible');
+  assert.equal(playbackTimers().length, 1);
+  await drainMicrotasks();
+  assert.equal(harness.tileRequests.length, requests);
+
+  // Shown again after a refresh was missed: the card updates straight away.
+  setPageVisibility(harness, 'hidden');
+  setClockOffset(harness, 20 * 60_000);
+  const before = [...card._radarLayers];
+  setPageVisibility(harness, 'visible');
+  await flushUntil(() => card._radarLayers[0] !== before[0], 'the missed refresh runs on return');
+  assert.ok(harness.tileRequests.length > requests);
+  assert.equal(radarStatus(card), null);
+  assert.equal(playbackTimers().length, 1);
+
+  setConnected(card, false);
+  assert.equal((harness.document.eventListeners.visibilitychange || []).length, 0, 'the page listener is removed');
+});
+
+test('a paused card stays paused when the page is shown again', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({ startup_playback: 'paused' }));
+  setPageVisibility(harness, 'hidden');
+  setPageVisibility(harness, 'visible');
+  assert.equal(card._playing, false);
+  assert.ok(!harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500));
+  setConnected(card, false);
+});
+
+test('time labels follow the Home Assistant server zone and 12-hour preference', async () => {
+  const harness = createHarness();
+  const hass = {
+    ...issueHass(),
+    config: { latitude: -27.55, longitude: 153.08, time_zone: 'Australia/Perth' },
+    locale: { time_zone: 'server', time_format: '12' },
+  };
+  const card = await initializeCard(harness, issueConfig({ startup_playback: 'paused' }), hass);
+  const newest = card._timestamps.at(-1);
+  const expected = new Intl.DateTimeFormat('en-AU', {
+    hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Australia/Perth',
+  }).format(new Date(newest));
+  assert.equal(timeLabel(card), expected);
+  assert.equal(timeline(card).children.at(-1).getAttribute('aria-label'), `Show ${expected}`);
+  setConnected(card, false);
+});
+
+test('playback only rewrites the timeline dots whose state changed', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({ frame_count: 5 }));
+  const dots = timeline(card).children;
+  const writes = dots.map(() => 0);
+  dots.forEach((dot, index) => {
+    const setAttribute = dot.setAttribute.bind(dot);
+    dot.setAttribute = (name, value) => {
+      writes[index] += 1;
+      setAttribute(name, value);
+    };
+  });
+
+  // Frame 4 -> 0: only the two dots that change pressed state are written.
+  runAnimationStep(harness);
+  assert.equal(activeFrameIndex(card), 0);
+  assert.deepEqual(writes, [1, 0, 0, 0, 1]);
+  setConnected(card, false);
+});
