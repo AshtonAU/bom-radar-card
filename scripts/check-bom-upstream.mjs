@@ -45,7 +45,11 @@ async function fetchWithRetry(url, options = {}) {
     } catch (error) {
       lastError = error;
       if (attempt === REQUEST_ATTEMPTS) {
-        throw error;
+        // A bare AbortError says nothing about which request stalled.
+        throw new Error(
+          `Request failed after ${REQUEST_ATTEMPTS} attempts (${error?.name || 'error'}): ${url}`,
+          { cause: error },
+        );
       }
     }
 
