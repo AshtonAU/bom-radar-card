@@ -75,6 +75,8 @@ class _Active:
     # Grows while polls fail or find no current frame; cleared by fresh imagery.
     backoff: timedelta | None = None
     failing: bool = False
+    # Whether the last attempt to fetch this product's overlays failed.
+    static_failing: bool = False
     refresh: asyncio.Task | None = None
     attempted: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -119,6 +121,7 @@ class StationHub:
         self._connect_after: datetime | None = None
         self._connect_backoff: timedelta | None = None
         self._connect_failure: Exception | None = None
+        self._create_task: Callable[[Coroutine], asyncio.Task] = asyncio.create_task
         self._stopped = False
 
     @property
@@ -131,6 +134,8 @@ class StationHub:
     # Lifecycle -------------------------------------------------------------
 
     def start(self, create_task: Callable[[Coroutine], asyncio.Task] = asyncio.create_task) -> None:
+        """Start polling. Every task the hub starts is created with `create_task`."""
+        self._create_task = create_task
         self._scheduler = create_task(self._schedule())
 
     async def stop(self) -> None:
@@ -171,6 +176,8 @@ class StationHub:
 
     async def catalogue(self) -> dict:
         """Which catalogue products BOM is publishing now (cached briefly)."""
+        if self._stopped:
+            raise HubBusy("hub stopped")
         now = self._now()
         checked = self._publishing_checked
         fresh_for = CATALOGUE_RETRY if self._publishing_error else CATALOGUE_TTL
@@ -181,7 +188,14 @@ class StationHub:
             else:
                 if self._catalogue_task is None:
                     self._catalogue_task = self._spawn(self._refresh_publishing())
-                await asyncio.shield(self._catalogue_task)
+                task = self._catalogue_task
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # The hub stopped while this request waited on its check.
+                    if self._stopped and task.cancelled():
+                        raise HubBusy("hub stopped") from None
+                    raise
         publishing = {
             product_id: frame_time(identifier)
             for product_id, identifier in sorted(self._publishing.items())
@@ -199,7 +213,7 @@ class StationHub:
     # Internals -------------------------------------------------------------
 
     def _spawn(self, coro: Coroutine) -> asyncio.Task:
-        task = asyncio.create_task(coro)
+        task = self._create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
@@ -220,7 +234,13 @@ class StationHub:
         state = self._active.get(product_id)
         if state is None:
             if len(self._active) >= self._max_active:
-                unused = [s for s in self._active.values() if now - s.last_used >= EVICT_AFTER]
+                # A product whose fetch is still running keeps its place, as it
+                # does in tick(): evicting it would let a second session for
+                # the same product start alongside the first.
+                unused = [
+                    s for s in self._active.values()
+                    if s.refresh is None and now - s.last_used >= EVICT_AFTER
+                ]
                 if not unused:
                     raise HubBusy(f"{len(self._active)} station products are already in use")
                 self._deactivate(min(unused, key=lambda s: s.last_used).product.product_id)
@@ -291,8 +311,16 @@ class StationHub:
         state.failing = False
         state.cache.apply(result, done)
         if result.static_error:
-            self._logger.warning("BOM static layers for %s were not usable: %s", product_id, result.static_error)
-        elif result.rejected:
+            # Overlays are retried for as long as a card shows the product;
+            # report the problem once, not on every retry.
+            log = self._logger.debug if state.static_failing else self._logger.warning
+            log("BOM static layers for %s were not usable: %s", product_id, result.static_error)
+            state.static_failing = True
+        elif result.layers is not None:
+            if state.static_failing:
+                self._logger.info("BOM static layers for %s recovered", product_id)
+            state.static_failing = False
+        if result.rejected:
             # Usually a frame BOM was still uploading; the next poll fetches it again.
             self._logger.debug("BOM FTP update for %s skipped frames: %s", product_id, result.problems())
         newest = state.cache.newest()
@@ -327,7 +355,14 @@ class StationHub:
                         self._session_failed(err, self._now())
                         results = {state.product.product_id: err for state in states}
                     else:
-                        self._session_succeeded()
+                        # A session that failed part-way returns what it had
+                        # fetched, with the failure for the remaining products.
+                        failure = next(
+                            (result for result in results.values() if isinstance(result, SESSION_ERRORS)), None)
+                        if failure is None:
+                            self._session_succeeded()
+                        else:
+                            self._session_failed(failure, self._now())
             done = self._now()
             for state in states:
                 self._record(state, results.get(state.product.product_id) or ValueError("no result returned"), done)
@@ -348,11 +383,12 @@ class StationHub:
             self._publishing_error = None
             self._session_succeeded()
         except Exception as err:  # noqa: BLE001 - reported to the editor and retried
-            if not isinstance(err, SESSION_ERRORS + PRODUCT_ERRORS):
+            if isinstance(err, SESSION_ERRORS + PRODUCT_ERRORS):
+                self._logger.warning("BOM FTP availability check failed: %s", err)
+            else:
                 self._logger.exception("Unexpected error checking BOM station availability")
             self._publishing_error = f"{type(err).__name__}: {err}"
             self._session_failed(err, self._now())
-            self._logger.warning("BOM FTP availability check failed: %s", err)
         finally:
             self._publishing_checked = self._now()
             self._catalogue_task = None

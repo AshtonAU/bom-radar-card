@@ -364,10 +364,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         # Listings succeed but the newest frame (05:34) never advances.
         self.assertEqual(await next_intervals(6), [1, 2, 4, 8, 10, 10])
         self.assertEqual((await hub.manifest("IDR043"))["status"], "stale")
-        # A successful listing with no frames at all is an outage too.
+        # A successful listing with no frames at all is an outage too. The
+        # last frames stay cached and are reported as stale.
         self.bom.newest = None
         self.assertEqual(await next_intervals(2), [10, 10])
-        self.assertEqual((await hub.manifest("IDR043"))["status"], "unavailable")
+        manifest = await hub.manifest("IDR043")
+        self.assertEqual((manifest["status"], [frame["id"] for frame in manifest["frames"]]),
+                         ("stale", ["202611210534"]))
         self.assertIsNone(hub.tick(), "nothing is due between outage polls")
 
         # Fresh imagery resets polling to BOM's five-minute cadence.
@@ -385,6 +388,132 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await hub.tick()
         self.assertEqual(state.backoff, timedelta(minutes=1))
         await hub.stop()
+
+    async def test_overlays_that_keep_failing_are_reported_once_until_they_recover(self) -> None:
+        results = []
+
+        def fetch(requests: list) -> dict:
+            self.bom.sessions.append([request.product.product_id for request in requests])
+            include_static = requests[0].include_static
+            good = include_static and not results
+            results.append(include_static)
+            return {"IDR043": station.FetchResult(
+                available=[self.bom.newest], frames={self.bom.newest: b"frame"},
+                layers=dict(LAYERS) if good else None,
+                coordinates=COORDINATES if good else None,
+                static_error="ValueError: IDR043.range.png is 100x100" if include_static and not good else None,
+            )}
+
+        hub = hub_module.StationHub(CATALOGUE, self.bom.run, fetch=fetch, now=lambda: self.now)
+        state = hub._activate("IDR043")
+        # Start with overlays that fail on every attempt.
+        results.append(True)
+
+        async def poll() -> None:
+            self.now = max(state.next_poll, state.cache.static_retry_at or self.now)
+            state.last_used = self.now  # a card is still showing the product
+            self.bom.newest = (self.now - timedelta(minutes=1)).strftime("%Y%m%d%H%M")
+            await hub.tick()
+
+        with self.assertLogs(hub_module.__name__, "DEBUG") as logs:
+            for _ in range(4):
+                await poll()
+        warnings = [record for record in logs.records if record.levelname == "WARNING"]
+        self.assertEqual(len(warnings), 1, [record.getMessage() for record in warnings])
+        self.assertIn("static layers for IDR043 were not usable", warnings[0].getMessage())
+        self.assertTrue(state.static_failing)
+
+        # Good overlays are reported once as a recovery.
+        results.clear()
+        with self.assertLogs(hub_module.__name__, "INFO") as logs:
+            await poll()
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["BOM static layers for IDR043 recovered"])
+        self.assertFalse(state.static_failing)
+        self.assertEqual(hub.layer("IDR043", "range"), b"layer")
+        await hub.stop()
+
+    async def test_a_full_hub_never_evicts_a_product_whose_fetch_is_running(self) -> None:
+        hub = self.make_hub(max_active=1)
+        self.bom.gate = asyncio.Event()
+        first = asyncio.create_task(hub.manifest("IDR043"))
+        await asyncio.sleep(0)
+        self.assertIsNotNone(hub._active["IDR043"].refresh)
+        # Long enough unused to make way, but its fetch has not finished.
+        self.now += hub_module.EVICT_AFTER
+        with self.assertRaises(hub_module.HubBusy):
+            await hub.manifest("IDR713")
+        self.assertEqual(hub.active_products, ["IDR043"])
+        self.bom.gate.set()
+        await first
+        self.bom.gate = None
+        # Once the fetch is done the unused product makes way as before.
+        self.now += hub_module.EVICT_AFTER
+        await hub.manifest("IDR713")
+        self.assertEqual(hub.active_products, ["IDR713"])
+        self.assertEqual(self.bom.sessions, [["IDR043"], ["IDR713"]])
+        await hub.stop()
+
+    async def test_a_session_that_fails_part_way_keeps_fetched_products_and_backs_off(self) -> None:
+        hub = self.make_hub()
+        await hub.manifest("IDR043")
+        await hub.manifest("IDR713")
+        timeout = TimeoutError("timed out")
+
+        def fetch(requests: list) -> dict:
+            self.bom.sessions.append([request.product.product_id for request in requests])
+            return {
+                "IDR043": station.FetchResult(available=["202611210534", "202611210540"],
+                                              frames={"202611210540": b"new frame"}),
+                "IDR713": timeout,
+            }
+
+        hub._fetch = fetch
+        self.now += timedelta(minutes=7)
+        await hub.tick()
+        self.assertEqual(hub.frame("IDR043", "202611210540"), b"new frame", "the fetched frame is kept")
+        self.assertEqual((await hub.manifest("IDR713"))["error"], "TimeoutError: timed out")
+        # The failure still holds back every other connection to BOM.
+        self.assertFalse(hub._may_connect(self.now))
+        self.assertEqual((await hub.catalogue())["error"], "TimeoutError: timed out")
+        self.assertEqual(self.bom.checks, 0)
+        await hub.stop()
+
+    async def test_a_stopping_hub_refuses_requests_and_starts_no_availability_check(self) -> None:
+        hub = self.make_hub()
+        hub.start()
+        self.bom.gate = asyncio.Event()
+        waiting = asyncio.create_task(hub.catalogue())
+        await asyncio.sleep(0)
+        await hub.stop()
+        # A request that was waiting on the cancelled check is refused cleanly.
+        with self.assertRaises(hub_module.HubBusy):
+            await waiting
+        with self.assertRaises(hub_module.HubBusy):
+            await hub.catalogue()
+        with self.assertRaises(hub_module.HubBusy):
+            await hub.manifest("IDR043")
+        self.bom.gate.set()
+        await asyncio.sleep(0)
+        self.assertEqual((self.bom.checks, self.bom.sessions), (0, []))
+        self.assertEqual(hub._tasks, set())
+
+    async def test_every_task_is_created_by_the_factory_given_to_start(self) -> None:
+        created = []
+
+        def create_task(coro) -> asyncio.Task:
+            task = asyncio.create_task(coro)
+            created.append(task)
+            return task
+
+        hub = self.make_hub()
+        hub.start(create_task)
+        await hub.manifest("IDR043")
+        await hub.catalogue()
+        # The scheduler, the product fetch and the availability check.
+        self.assertEqual(len(created), 3)
+        await hub.stop()
+        self.assertTrue(all(task.done() for task in created))
 
 
 if __name__ == "__main__":

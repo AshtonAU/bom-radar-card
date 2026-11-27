@@ -107,6 +107,9 @@ class FakeFtp:
     def __exit__(self, *exc: object) -> None:
         return None
 
+    def close(self) -> None:
+        self.closed = True
+
     def login(self) -> None:
         self.logged_in = True
 
@@ -480,6 +483,28 @@ class FetchAndCacheTests(unittest.TestCase):
         self.assertEqual(list(results["IDR713"].frames), ["202611210535"])
         self.assertRegex(results["IDR713"].static_error, "550 IDR713.background.png")
 
+    def test_a_session_failure_part_way_keeps_the_products_already_fetched(self) -> None:
+        files = bom_files(["202611210534"])
+        failing = f"{station.RADAR_DIR}/IDR713.T.202611210535.png"
+        files[failing] = png()
+        files[f"{station.RADAR_DIR}/IDR042.T.202611210534.png"] = png()
+        ftp = FakeFtp(files, fail_on=failing)
+        requests = [
+            station.FetchRequest(PRODUCT, frozenset(), False),
+            station.FetchRequest(CATALOGUE["IDR713"], frozenset(), False),
+            station.FetchRequest(CATALOGUE["IDR042"], frozenset(), False),
+        ]
+        results = station.fetch_updates(requests, connect=ftp)
+        self.assertEqual(list(results["IDR043"].frames), ["202611210534"], "the first product's frame is kept")
+        for product_id in ("IDR713", "IDR042"):
+            self.assertIsInstance(results[product_id], ftplib.error_temp, product_id)
+        self.assertNotIn(f"{station.RADAR_DIR}/IDR042.T.202611210534.png", ftp.retrieved,
+                         "nothing more is requested on the failed session")
+        self.assertTrue(ftp.closed, "the unusable connection is dropped without a QUIT")
+        # A failure before any product completed still fails the whole session.
+        with self.assertRaises(ftplib.error_temp):
+            station.fetch_updates(requests[1:], connect=FakeFtp(files, fail_on=failing))
+
     def test_static_layers_with_mislabelled_coordinates_are_rejected(self) -> None:
         files = bom_files(["202611210534"])
         files[f"{station.COORDINATES_DIR}/IDR043.map"] = COORDINATES.replace("(128 km)", "(256 km)").encode()
@@ -591,6 +616,10 @@ class FetchAndCacheTests(unittest.TestCase):
         cache.apply(station.FetchResult(available=["202611210534"]), now)
         self.assertEqual(list(cache.frames), ["202611210534"])
         self.assertEqual(len(cache.layers), len(station.STATIC_LAYERS))
+        # A listing with no frames at all keeps the cached ones on screen.
+        cache.apply(station.FetchResult(available=[]), now)
+        self.assertEqual(list(cache.frames), ["202611210534"])
+        self.assertEqual(cache.manifest(now)["status"], "ok")
 
         cache.record_failure("EOFError: connection closed")
         later = now + timedelta(minutes=16)

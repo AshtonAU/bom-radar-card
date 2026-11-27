@@ -434,19 +434,30 @@ def fetch_updates(
 ) -> dict[str, FetchResult | Exception]:
     """Update several products in one FTP session.
 
-    Session failures (connection, timeout, temporary server errors) propagate
-    and fail every product. A product-specific problem, such as a malformed
-    image, is returned in place of that product's result only.
+    A product-specific problem, such as a malformed image, is returned in
+    place of that product's result only. A session failure (connection,
+    timeout, temporary server error) before any product completed propagates.
+    One that strikes later keeps what was already fetched: the remaining
+    products are returned with that error instead, so a timeout on one product
+    does not throw away another's new frame.
     """
     results: dict[str, FetchResult | Exception] = {}
     with connect(FTP_HOST, timeout=FTP_TIMEOUT_SECONDS) as ftp:
         ftp.login()
-        for request in requests:
+        for index, request in enumerate(requests):
             try:
                 results[request.product.product_id] = _fetch_product(
                     ftp, request.product, request.known_frames, request.include_static)
             except PRODUCT_ERRORS as err:
                 results[request.product.product_id] = err
+            except SESSION_ERRORS as err:
+                if not any(isinstance(result, FetchResult) for result in results.values()):
+                    raise
+                for unfinished in requests[index:]:
+                    results[unfinished.product.product_id] = err
+                # The control connection is not usable; skip the polite QUIT.
+                ftp.close()
+                break
     return results
 
 
@@ -513,6 +524,8 @@ class StationCache:
     static_backoff: timedelta | None = None
     checked_at: datetime | None = None
     last_error: str | None = None
+    # (the layers dict a version was computed for, that version)
+    _version: tuple[dict, str] | None = field(default=None, repr=False, compare=False)
 
     def static_due(self, now: datetime) -> bool:
         if self.static_retry_at is not None and now < self.static_retry_at:
@@ -521,7 +534,11 @@ class StationCache:
 
     def apply(self, result: FetchResult, now: datetime) -> None:
         available = set(result.available)
-        merged = {key: value for key, value in self.frames.items() if key in available}
+        # A listing with no frames at all may be a momentary gap rather than
+        # an outage. Keep the cached frames: they are reported stale as they
+        # age, whereas dropping them would blank every card showing the product
+        # and download the whole sequence again.
+        merged = {key: value for key, value in self.frames.items() if not available or key in available}
         merged.update(result.frames)
         self.frames = dict(sorted(merged.items())[-MAX_FRAMES:])
         if result.layers is not None:
@@ -543,11 +560,15 @@ class StationCache:
         """Identify the cached overlays' content, so cards reload them only when it changes."""
         if not self.layers:
             return None
-        digest = hashlib.sha256()
-        for name in STATIC_LAYERS:
-            data = self.layers.get(name, b"")
-            digest.update(len(data).to_bytes(4, "big") + data)
-        return digest.hexdigest()[:16]
+        # Every manifest request asks for this; hash a set of overlays once.
+        # `apply` replaces the dict whenever the overlays change.
+        if self._version is None or self._version[0] is not self.layers:
+            digest = hashlib.sha256()
+            for name in STATIC_LAYERS:
+                data = self.layers.get(name, b"")
+                digest.update(len(data).to_bytes(4, "big") + data)
+            self._version = (self.layers, digest.hexdigest()[:16])
+        return self._version[1]
 
     def newest(self) -> datetime | None:
         if not self.frames:
