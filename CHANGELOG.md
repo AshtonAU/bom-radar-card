@@ -11,8 +11,9 @@
   the home marker stays at home, and neither option adds network requests.
   Retired Dampier is no longer listed; a saved retired or unknown site opens at
   the custom centre or home location with an explanation in the editor.
-- Add optional station radar imagery (`station_product`, **Map → Radar view →
-  Station radar**): any radar's own BOM rain product at 512, 256, 128 or 64 km
+- Add experimental, optional station radar imagery (`station_product`, **Map →
+  Radar view → Station radar**; the editor offers the choice once the
+  integration below is set up, so other cards and editors are unchanged): any radar's own BOM rain product at 512, 256, 128 or 64 km
   where BOM offers it (253 products across 68 radars), at its native square
   aspect ratio with BOM's range rings and place names and playback by issued
   times. New selections default to 128 km, and a range picker lists only that

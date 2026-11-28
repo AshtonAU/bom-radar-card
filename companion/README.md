@@ -1,12 +1,13 @@
 # BOM Radar Station integration
 
-An optional Home Assistant integration that lets [BOM Radar Card](../README.md)
+An optional, experimental Home Assistant integration that lets [BOM Radar Card](../README.md)
 show a BOM radar's own fixed rain product: the square 512 × 512 image BOM
 publishes for each radar at 512, 256, 128 and, for most radars, 64 km range.
 
 Set it up once per Home Assistant server. Each dashboard card then chooses its
-own station and range under **Map → Radar view → Station radar**. The card's
-default national mosaic does not need this integration.
+own station and range under **Map → Radar view → Station radar**; that choice
+appears in the card editor once this integration is set up. The card's default
+national mosaic does not need this integration.
 
 ## Why a companion integration
 

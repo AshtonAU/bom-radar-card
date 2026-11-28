@@ -4096,18 +4096,23 @@ class BomRadarCardEditor extends HTMLElement {
       notices.push(['station-warning', true, `BOM isn&apos;t publishing ${escapeHtml(stationProduct.label)} right now. Your choice is kept, and the card shows the national map until it returns.`]);
     }
     const help = stationMode
-      ? 'Shows BOM&apos;s own image for this radar at a fixed scale, with its range rings and place names. If it stops updating, the card shows the national map and says so.'
+      ? 'Experimental. Shows BOM&apos;s own image for this radar at a fixed scale, with its range rings and place names. If it stops updating, the card shows the national map and says so.'
       : 'Centre the national radar mosaic on a radar site. This does not isolate that radar&apos;s observations. Your home marker stays in place.';
     const describedBy = [...notices.map(([id]) => id), 'radar-station-help'].join(' ');
 
+    // Station radar is experimental and needs its integration, so the choice
+    // appears only once that is set up, or on a card that already uses it
+    // (to explain what is missing and to switch back). YAML works either way.
+    const offerStationView = stationMode || companionLoaded;
+
     return `
-          <fieldset class="radar-view">
+          ${offerStationView ? `<fieldset class="radar-view">
             <legend class="field-label">Radar view</legend>
             <div class="segmented">
               <label class="segment"><input type="radio" id="radar_view_national" name="radar_view" value="national" ${stationMode ? '' : 'checked'}><span>National map</span></label>
               <label class="segment"><input type="radio" id="radar_view_station" name="radar_view" value="station" ${stationMode ? 'checked' : ''}><span>Station radar</span></label>
             </div>
-          </fieldset>
+          </fieldset>` : ''}
           <div class="row">
             <div class="station-row${showRange ? ' has-range' : ''}">
               <div class="row">
@@ -4312,8 +4317,9 @@ class BomRadarCardEditor extends HTMLElement {
   // including a station product BOM is not publishing right now.
   _applyRadarSource(config, source) {
     const get = (id) => this.shadowRoot.getElementById(id);
-    if (!get('radar_view_station')) return;
-    const view = get('radar_view_station').checked ? 'station' : 'national';
+    // Without the view choice on screen the card stays as it is saved.
+    const stationRadio = get('radar_view_station');
+    const view = (stationRadio ? stationRadio.checked : this._isStationMode()) ? 'station' : 'national';
     const saved = normalizeStationProductValue(this._config.station_product);
     const wasStation = saved !== '';
     const picked = source === 'radar_station' ? this._pickedStation : undefined;

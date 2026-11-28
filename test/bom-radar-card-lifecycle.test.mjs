@@ -3835,7 +3835,7 @@ test('editor preserves custom centre when switching away from a selected radar',
   assert.equal(config.center_longitude, 150.5);
   editor.setConfig(config);
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, '');
-  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national'), null, 'no view choice without the integration');
   assert.equal(editor.shadowRoot.getElementById('center_latitude').value, '-31.5');
   assert.equal(editor.shadowRoot.getElementById('center_longitude').value, '150.5');
 });
@@ -4936,16 +4936,58 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   assert.equal(emitted.at(-1).radar_station, '4', 'the national map stays centred on the station');
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
   assert.match(editor.shadowRoot.innerHTML, /id="show_range_rings"/);
+  // Without the integration a national card offers no station view.
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /Station radar/);
 
+  // Once the integration is set up the choice appears and works.
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR043', 'back to the centred radar at 128 km');
   assert.equal(Object.hasOwn(emitted.at(-1), 'radar_station'), false);
 });
 
+test('editor offers station radar only with the integration set up or on a card that already uses it', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  const emitted = [];
+  editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
+  editor.hass = issueHass();
+  editor.setConfig(issueConfig());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /Radar view<|Station radar|Experimental/);
+
+  // Picking a radar to centre on still works with the choice hidden.
+  editor._chooseRadarStation('71');
+  assert.equal(emitted.at(-1).radar_station, '71');
+  assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
+  // Unrelated edits never turn a national card into a station card.
+  const zoom = editor.shadowRoot.getElementById('show_zoom');
+  zoom.dispatchEvent({ type: 'change', target: zoom });
+  assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
+  assert.equal(emitted.at(-1).radar_station, '71');
+
+  // A card that already uses station radar keeps its settings and shows the choice.
+  editor.setConfig(issueConfig({ station_product: 'IDR713' }));
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, true);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">Experimental\. Shows BOM/);
+  const zoomAgain = editor.shadowRoot.getElementById('show_zoom');
+  zoomAgain.dispatchEvent({ type: 'change', target: zoomAgain });
+  assert.equal(emitted.at(-1).station_product, 'IDR713');
+
+  // Setting up the integration reveals the choice on a national card.
+  editor.setConfig(issueConfig());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, false);
+});
+
 test('editor picks a station and range: 128 km by default, keeping an explicit range where offered', () => {
   const harness = createHarness();
   const editor = new harness.Editor();
-  editor.hass = issueHass();
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
   const emitted = [];
   editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
   editor.setConfig(issueConfig());

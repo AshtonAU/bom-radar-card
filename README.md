@@ -226,7 +226,7 @@ The site list is bundled from BOM's [public radar-site layer](https://api.bom.go
 are not in that layer (Melbourne Broadmeadows, Darwin Airport, Perth Airport,
 Hobart Airport and Norfolk Island). These options add no runtime API calls.
 
-**Station radar imagery**
+**Station radar imagery (experimental)**
 
 ```yaml
 type: custom:bom-radar-card
@@ -234,8 +234,11 @@ station_product: IDR043 # Newcastle 128 km
 map_height: 560
 ```
 
-Choose **Map → Radar view → Station radar**, search for a station, and pick a
-range. The card shows that radar's own BOM product: the square 512 × 512 image
+This is an experimental, opt-in view; cards that do not use it are unaffected.
+Once the BOM Radar Station integration is set up, the editor shows a **Radar
+view** choice under **Map**: choose **Station radar**, search for a station, and
+pick a range. Without the integration the choice is not shown, and
+`station_product` can still be set in YAML. The card shows that radar's own BOM product: the square 512 × 512 image
 at its native aspect ratio, with BOM's range rings and place names, and playback
 by the frames' issued times. The same view appears every time; the card's zoom,
 pan and layer controls are hidden while it is shown. Each card chooses its own
