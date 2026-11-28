@@ -84,7 +84,13 @@ import {
   createTimestampAvailabilityResolver,
 } from './timestamp-availability.js';
 import { formatLayerTimestamp, getTimePreferences } from './time-format.js';
-import { generateFallbackTimestamps } from './timestamps.js';
+import {
+  DEFAULT_FORECAST_STEP_HOURS,
+  generateFallbackTimestamps,
+  getForecastFrameStride,
+  normalizeForecastStepHours,
+  supportsForecastStep,
+} from './timestamps.js';
 import { getLegendConfig, renderLegendHtml, renderLegendBandsHtml } from './legend.js';
 import { loadUiFont } from './ui-font.js';
 import { getLayerPickerBounds } from './layer-picker-layout.js';
@@ -123,6 +129,29 @@ const STARTUP_PLAYBACK_OPTIONS = [
   ['once', 'Play once'],
   ['paused', 'Start paused'],
 ];
+const FORECAST_STEP_OPTIONS = [
+  [3, 'Every 3 hours'],
+  [6, 'Every 6 hours'],
+  [12, 'Every 12 hours'],
+  [24, 'Once a day'],
+];
+
+// What the chosen spacing plays for a layer, for the editor's help text.
+function describeForecastSpan(layerConfig, frameCount, forecastStepHours) {
+  if (!supportsForecastStep(layerConfig)) {
+    return 'Applies to 3-hourly forecast layers such as rain chance, wind and temperature. Radar and daily layers always show every frame.';
+  }
+  const frames = generateFallbackTimestamps(
+    layerConfig, frameCount, new Date(), getForecastFrameStride(layerConfig, forecastStepHours),
+  ).length;
+  const hours = (frames - 1) * forecastStepHours;
+  const span = hours < 48 ? `${hours} hours` : `${Number((hours / 24).toFixed(1))} days`;
+  if (frames < 2) return 'One frame shows the start of this forecast.';
+  const reach = `${frames} frames play the next ${span} of this forecast.`;
+  return frames < frameCount
+    ? `${reach} BOM forecasts this layer fewer days ahead, so it has fewer frames at this spacing.`
+    : `${reach} Space frames further apart to play more days.`;
+}
 const normalizeStartupPlayback = (value) => STARTUP_PLAYBACK_OPTIONS.some(([mode]) => mode === value) ? value : 'loop';
 const SUN_ENTITY_ID = 'sun.sun';
 
@@ -1141,8 +1170,8 @@ function getTimestampAvailabilityResolver(layerConfig) {
   return resolver;
 }
 
-async function getLayerTimestamps(layerConfig, count = 9, isCurrent) {
-  const timestamps = generateFallbackTimestamps(layerConfig, count);
+async function getLayerTimestamps(layerConfig, count = 9, isCurrent, frameStride = 1) {
+  const timestamps = generateFallbackTimestamps(layerConfig, count, new Date(), frameStride);
   if (!timestamps.length) return timestamps;
 
   return getTimestampAvailabilityResolver(layerConfig).resolve({
@@ -1608,6 +1637,7 @@ class BomRadarCard extends HTMLElement {
       center_longitude: parseOptionalFiniteNumber(config.center_longitude),
       zoom_level: clampNumber(config.zoom_level, 7, MIN_MAP_ZOOM, maxDisplayZoom),
       frame_count: clampInteger(config.frame_count, 9, 1, 9),
+      forecast_step_hours: normalizeForecastStepHours(config.forecast_step_hours),
       frame_delay: clampPositiveInteger(config.frame_delay, 500, 100, MAX_TIMEOUT_DELAY_MS),
       restart_delay: clampPositiveInteger(config.restart_delay, 1500, 500, MAX_TIMEOUT_DELAY_MS),
       startup_playback: startupPlayback,
@@ -2628,7 +2658,10 @@ class BomRadarCard extends HTMLElement {
       this._getMosaicLayerKey() === layerKey &&
       !(this._committedSource === 'station' && this._stationFresh)
     );
-    const timestamps = await getLayerTimestamps(layerConfig, this._config.frame_count, isCurrent);
+    const timestamps = await getLayerTimestamps(
+      layerConfig, this._config.frame_count, isCurrent,
+      getForecastFrameStride(layerConfig, this._config.forecast_step_hours),
+    );
 
     if (!isCurrent() || !timestamps.length) {
       return false;
@@ -3838,6 +3871,17 @@ class BomRadarCardEditor extends HTMLElement {
             <label for="frame_count">Frames per loop</label>
             <input type="number" id="frame_count" min="1" max="9" value="${escapeHtml(cfg.frame_count || 9)}">
           </div>
+          <div class="row">
+            <label for="forecast_step_hours">Forecast frames</label>
+            <select id="forecast_step_hours" aria-describedby="forecast-step-help">
+              ${FORECAST_STEP_OPTIONS.map(([value, label]) =>
+                `<option value="${value}" ${normalizeForecastStepHours(cfg.forecast_step_hours) === value ? 'selected' : ''}>${label}</option>`
+              ).join('')}
+            </select>
+            <div class="help-text" id="forecast-step-help">${describeForecastSpan(
+              getBomLayerConfig(activeEditorLayer), clampInteger(cfg.frame_count, 9, 1, 9), normalizeForecastStepHours(cfg.forecast_step_hours),
+            )}</div>
+          </div>
           <div class="row-inline">
             <div class="row">
               <label for="frame_delay">Time per frame (ms)</label>
@@ -3965,6 +4009,7 @@ class BomRadarCardEditor extends HTMLElement {
     // Bind events
     const fields = [
       'layer', 'basemap_provider', 'basemap_style', 'basemap_api_key', 'ui_theme', 'startup_playback',
+      'forecast_step_hours',
       'zoom_level', 'map_height', 'center_latitude', 'center_longitude',
       'frame_delay', 'restart_delay', 'radar_opacity', 'chrome_opacity', 'frame_count',
       'marker_latitude', 'marker_longitude', 'accent_color', 'location_color',
@@ -4415,6 +4460,13 @@ class BomRadarCardEditor extends HTMLElement {
     const startupPlayback = normalizeStartupPlayback(get('startup_playback')?.value);
     if (startupPlayback === 'loop') delete config.startup_playback;
     else config.startup_playback = startupPlayback;
+
+    const forecastStep = get('forecast_step_hours');
+    if (forecastStep) {
+      const hours = normalizeForecastStepHours(forecastStep.value);
+      if (hours === DEFAULT_FORECAST_STEP_HOURS) delete config.forecast_step_hours;
+      else config.forecast_step_hours = hours;
+    }
 
     const useCustomAccent = get('use_custom_accent_color');
     if (useCustomAccent?.checked) {

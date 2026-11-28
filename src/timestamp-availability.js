@@ -124,15 +124,15 @@ export function createTimestampAvailabilityResolver({
       const shiftForward = !firstAvailable && lastAvailable;
       if (!shiftBackward && !shiftForward) return original;
 
-      const replacement = shiftBackward
-        ? shiftTimestamp(firstTimestamp, -1, stepMinutes)
-        : shiftTimestamp(lastTimestamp, 1, stepMinutes);
+      // The whole window moves by one publication step. For consecutive
+      // frames that drops one end and adds the next frame at the other; frames
+      // spaced further apart keep their spacing.
+      const offset = shiftBackward ? -1 : 1;
+      const replacement = shiftTimestamp(shiftBackward ? firstTimestamp : lastTimestamp, offset, stepMinutes);
       const replacementAvailable = await getAvailability(cacheKey, replacement);
       if (!requestIsCurrent(isCurrent) || !replacementAvailable) return original;
 
-      return shiftBackward
-        ? [replacement, ...original.slice(0, -1)]
-        : [...original.slice(1), replacement];
+      return original.map((timestamp) => shiftTimestamp(timestamp, offset, stepMinutes));
     },
   };
 }

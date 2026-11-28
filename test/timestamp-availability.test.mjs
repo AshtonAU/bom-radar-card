@@ -293,3 +293,26 @@ test('requires non-zero image dimensions and handles errors and timeouts', async
   assert.equal(await timedOut, false);
   assert.match(images[3].src, /^data:image\/gif;/, 'timeout cancels the underlying image request locally');
 });
+
+test('a rollover moves spaced-out frames together and keeps their spacing', async () => {
+  // Frames every 12 hours of a 3-hourly product; the newest is not published yet.
+  const timestamps = ['2026-08-11T03:00:00Z', '2026-08-11T15:00:00Z', '2026-08-12T03:00:00Z'];
+  const published = new Set([
+    '2026-08-11T00:00:00Z', '2026-08-11T03:00:00Z', '2026-08-11T12:00:00Z',
+    '2026-08-11T15:00:00Z', '2026-08-12T00:00:00Z',
+  ]);
+  const resolver = createTimestampAvailabilityResolver({ probe: async (timestamp) => published.has(timestamp) });
+  assert.deepEqual(
+    await resolver.resolve({ cacheKey: 'spaced', timestamps, stepMinutes: 180 }),
+    ['2026-08-11T00:00:00Z', '2026-08-11T12:00:00Z', '2026-08-12T00:00:00Z'],
+  );
+
+  // The oldest has been withdrawn and the next one is out: move forward.
+  const later = new Set(['2026-08-11T06:00:00Z', '2026-08-11T15:00:00Z', '2026-08-11T18:00:00Z',
+    '2026-08-12T03:00:00Z', '2026-08-12T06:00:00Z']);
+  const forward = createTimestampAvailabilityResolver({ probe: async (timestamp) => later.has(timestamp) });
+  assert.deepEqual(
+    await forward.resolve({ cacheKey: 'spaced', timestamps, stepMinutes: 180 }),
+    ['2026-08-11T06:00:00Z', '2026-08-11T18:00:00Z', '2026-08-12T06:00:00Z'],
+  );
+});

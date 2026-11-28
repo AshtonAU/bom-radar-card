@@ -116,3 +116,51 @@ test('preserves v1.10.1 daily forecast anchors and limits', () => {
     '2026-08-15T00:00:00Z',
   ]);
 });
+
+test('forecast frames can be spaced apart to cover more days, from the same first frame', async () => {
+  const { getForecastFrameStride } = await import('../src/timestamps.js');
+  const layer = BOM_LAYERS.air_temperature;
+  const everyFrame = generateFallbackTimestamps(layer, 9, EARLY_AUDIT_TIME);
+  assert.deepEqual(everyFrame, timestampRange('2026-08-11T03:00:00Z', 9, 180));
+
+  const spans = { 3: [9, 24], 6: [9, 48], 12: [9, 96], 24: [6, 120] };
+  for (const [hours, [count, spanHours]] of Object.entries(spans)) {
+    const stride = getForecastFrameStride(layer, Number(hours));
+    const frames = generateFallbackTimestamps(layer, 9, EARLY_AUDIT_TIME, stride);
+    assert.equal(frames[0], everyFrame[0], `${hours} h spacing starts at BOM's next frame`);
+    assert.deepEqual(frames, timestampRange('2026-08-11T03:00:00Z', count, Number(hours) * 60), `${hours} h spacing`);
+    assert.equal((Date.parse(frames.at(-1)) - Date.parse(frames[0])) / 3_600_000, spanHours);
+  }
+});
+
+test('shorter forecasts stop where BOM publishes them', async () => {
+  const { getForecastFrameStride } = await import('../src/timestamps.js');
+  const lengths = (layerKey) => [6, 12, 24].map((hours) => generateFallbackTimestamps(
+    BOM_LAYERS[layerKey], 9, EARLY_AUDIT_TIME, getForecastFrameStride(BOM_LAYERS[layerKey], hours),
+  ).length);
+  assert.deepEqual(lengths('wave_total_height'), [9, 6, 3], 'waves are forecast about three days ahead');
+  assert.deepEqual(lengths('uv_index'), [9, 7, 4], 'UV is forecast about four days ahead');
+  assert.deepEqual(lengths('forecast_rain_chance_3hr'), [9, 9, 6]);
+  // A shorter loop is still honoured.
+  assert.equal(generateFallbackTimestamps(BOM_LAYERS.wind_speed_kmh, 4, EARLY_AUDIT_TIME, 8).length, 4);
+});
+
+test('observations and daily products always show every frame', async () => {
+  const { getForecastFrameStride, normalizeForecastStepHours, supportsForecastStep } = await import('../src/timestamps.js');
+  for (const layerKey of ['reflectivity', 'rain_rate', 'accumulation_24hr', 'forecast_rain_chance_daily', 'uv_max_daily']) {
+    const layer = BOM_LAYERS[layerKey];
+    assert.equal(supportsForecastStep(layer), false, layerKey);
+    assert.equal(getForecastFrameStride(layer, 24), 1, layerKey);
+    assert.deepEqual(
+      generateFallbackTimestamps(layer, 9, EARLY_AUDIT_TIME, 8),
+      generateFallbackTimestamps(layer, 9, EARLY_AUDIT_TIME),
+      `${layerKey} ignores forecast spacing`,
+    );
+  }
+  assert.equal(supportsForecastStep(BOM_LAYERS.air_temperature), true);
+  assert.deepEqual([3, 6, 12, 24].map((hours) => getForecastFrameStride(BOM_LAYERS.air_temperature, hours)), [1, 2, 4, 8]);
+  for (const invalid of [undefined, null, '', 0, 5, 48, 'daily', -6]) {
+    assert.equal(normalizeForecastStepHours(invalid), 3, String(invalid));
+  }
+  assert.equal(normalizeForecastStepHours('12'), 12);
+});

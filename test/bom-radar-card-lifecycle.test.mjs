@@ -5678,3 +5678,73 @@ test('playback only rewrites the timeline dots whose state changed', async () =>
   assert.deepEqual(writes, [1, 0, 0, 0, 1]);
   setConnected(card, false);
 });
+
+function frameSpacingHours(card) {
+  return [...new Set(card._timestamps.slice(1).map((time, index) =>
+    (Date.parse(time) - Date.parse(card._timestamps[index])) / 3_600_000))];
+}
+
+test('forecast frame spacing plays more days of a forecast and leaves radar untouched', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({
+    layer: 'air_temperature', forecast_step_hours: 12, show_layer_switcher: true, show_layer_label: true,
+  }));
+  assert.equal(card._timestamps.length, 9);
+  assert.deepEqual(frameSpacingHours(card), [12], 'every frame is 12 hours after the last');
+  assert.ok(harness.tileRequests.some((request) => request.url.includes(`time=${card._timestamps.at(-1)}`)),
+    'the spaced-out frames are the ones requested');
+
+  // Observed radar ignores the forecast setting.
+  await card._setLayer('reflectivity');
+  assertShowsProduct(card, 'reflectivity');
+  assert.deepEqual(frameSpacingHours(card), [5 / 60]);
+
+  // Daily spacing stops where BOM's forecast is always published.
+  card.setConfig(issueConfig({ layer: 'forecast_rain_chance_3hr', forecast_step_hours: 24 }));
+  await flushUntil(() => harness.leafletState.maps.length === 2 && timeline(card)?.children.length === 6);
+  assert.deepEqual(frameSpacingHours(card), [24]);
+  setConnected(card, false);
+});
+
+test('invalid forecast spacing falls back to every published frame', async () => {
+  for (const forecast_step_hours of [undefined, 5, 'weekly', 0]) {
+    const harness = createHarness();
+    const card = await initializeCard(harness, issueConfig({ layer: 'air_temperature', forecast_step_hours }));
+    assert.equal(card._config.forecast_step_hours, 3);
+    assert.deepEqual(frameSpacingHours(card), [3]);
+    setConnected(card, false);
+  }
+});
+
+test('editor round-trips forecast frame spacing and omits the default from saved YAML', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  editor.hass = issueHass();
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 'invalid' }));
+  assert.equal(editor.shadowRoot.getElementById('forecast_step_hours').value, '3');
+  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 24 hours of this forecast\. Space frames further apart/);
+  let config;
+  editor.addEventListener('config-changed', event => { config = event.detail.config; });
+  for (const hours of [6, 12, 24, 3]) {
+    const select = editor.shadowRoot.getElementById('forecast_step_hours');
+    select.value = String(hours);
+    select.dispatchEvent({ type: 'change', target: select });
+    assert.equal(config.forecast_step_hours, hours === 3 ? undefined : hours);
+    assert.equal(Object.hasOwn(config, 'forecast_step_hours'), hours !== 3);
+    assert.equal(config.frame_count, 9);
+    editor.setConfig(config);
+    assert.equal(editor.shadowRoot.getElementById('forecast_step_hours').value, String(hours));
+  }
+  // The help text states what the current layer, frame count and spacing play.
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 12 }));
+  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 4 days of this forecast/);
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 12, frame_count: 4 }));
+  assert.match(editor.shadowRoot.innerHTML, /4 frames play the next 36 hours of this forecast/);
+  editor.setConfig(issueConfig({ layer: 'wave_total_height', forecast_step_hours: 24 }));
+  assert.match(editor.shadowRoot.innerHTML, /3 frames play the next 2 days of this forecast\. BOM forecasts this layer fewer days ahead/);
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 24, frame_count: 1 }));
+  assert.match(editor.shadowRoot.innerHTML, /One frame shows the start of this forecast/);
+  // Radar layers explain that the setting does not apply to them.
+  editor.setConfig(issueConfig({ layer: 'reflectivity' }));
+  assert.match(editor.shadowRoot.innerHTML, /Applies to 3-hourly forecast layers/);
+});
