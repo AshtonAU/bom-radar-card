@@ -138,6 +138,7 @@ not need conversion.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `frame_count` | number | `9` | Maximum animation frames, clamped to 1–9. Some daily products provide fewer. |
+| `forecast_step_hours` | number | `3` | Hours between frames on 3-hourly forecast layers: `3`, `6`, `12` or `24`. With nine frames that plays the next day, 2 days, 4 days or 5 days of the forecast; the editor shows what your settings play. Set under **Playback → Forecast frames**. Wave and UV forecasts cover fewer days, so their longer spacings show fewer frames. Radar and daily layers always show every frame. |
 | `startup_playback` | string | `loop` | Playback on a fresh card load: `loop`, `once`, or `paused`. Set under **Playback → When the card opens**. `once` plays from the first frame to the final frame and pauses; `paused` starts on the latest radar observation (the first frame for forecast layers). Pressing Play starts continuous playback in either mode. |
 | `frame_delay` | number | `500` | Delay between frames in milliseconds; minimum 100 ms. |
 | `restart_delay` | number | `1500` | Pause on the final frame in milliseconds; minimum 500 ms. |
@@ -186,6 +187,8 @@ recorder:
 See the integration's [configuration guidance](https://github.com/mrk-its/homeassistant-blitzortung#configuration) for its own setup and limits. Treat lightning as best-effort visual context, not as a safety warning. Lightning data &copy; [Blitzortung.org](https://www.blitzortung.org/).
 
 ### Compatibility
+
+Frame times use 24-hour time in the browser's time zone. They follow your Home Assistant profile where it says otherwise: **Time zone → Use server time zone** shows the server's zone (useful on a wall tablet whose own clock zone is wrong), and **Time format → 12 hours** shows am/pm.
 
 Unknown YAML keys are ignored so migrated dashboards continue loading. Use `radar_opacity` for the BOM overlay; keys from other radar cards such as `overlay_transparency` and `show_scale` are not supported.
 
@@ -632,7 +635,10 @@ The card renders BOM's 256×256 PNG time-series tiles over the selected basemap:
 4. Refresh the timestamps and layers every five minutes. Replacement frames
    load hidden behind the visible ones; the imagery, product label and time
    change together only once the replacement frame for the current view has
-   fully loaded.
+   fully loaded. While the page is hidden (a background tab, the app in the
+   background, a screen that is off) playback stops and nothing is downloaded;
+   when it is shown again the card resumes, and refreshes at once if it missed
+   a refresh.
 5. Treat a frame as usable only when every weather tile in view has loaded.
    A dry tile is a valid transparent image; a tile that fails after one retry
    makes its frame unavailable. Tiles Leaflet keeps just outside the view do
@@ -691,7 +697,9 @@ Both clear automatically after the next successful five-minute refresh.
 
 ### The timeline shows fewer frames than requested
 
-`frame_count` is capped at nine. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter.
+`frame_count` is capped at nine. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter. Wave and UV forecasts spaced 12 or 24 hours apart also show fewer frames, because BOM forecasts them only three to four days ahead.
+
+BOM's national radar layers hold 45 minutes of observations (nine five-minute frames), so the radar loop cannot be made longer.
 
 ### The map is blank outside Australia
 
