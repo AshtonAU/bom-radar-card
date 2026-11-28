@@ -210,6 +210,50 @@ class StationHub:
             "active": self.active_products,
         }
 
+    def diagnostics(self) -> dict:
+        """Summarise what is being fetched and any reason it is not updating."""
+        now = self._now()
+
+        def seconds_until(moment: datetime | None) -> int | None:
+            return None if moment is None else max(0, round((moment - now).total_seconds()))
+
+        products = {}
+        for product_id, state in sorted(self._active.items()):
+            cache = state.cache
+            products[product_id] = {
+                "name": state.product.name,
+                "radius_km": state.product.radius_km,
+                "status": cache.status(now),
+                "frames": len(cache.frames),
+                "oldest_frame": frame_time(min(cache.frames)) if cache.frames else None,
+                "newest_frame": frame_time(max(cache.frames)) if cache.frames else None,
+                "overlays": sorted(cache.layers),
+                "checked": _iso(cache.checked_at),
+                "last_error": cache.last_error,
+                "fetching": state.refresh is not None,
+                "next_poll_in_seconds": seconds_until(state.next_poll),
+                "backoff_seconds": round(state.backoff.total_seconds()) if state.backoff else None,
+                "overlays_failing": state.static_failing,
+                "last_requested_seconds_ago": max(0, round((now - state.last_used).total_seconds())),
+            }
+        return {
+            "catalogue_products": len(self._products),
+            "catalogue_surveyed": self._surveyed,
+            "max_active_products": self._max_active,
+            "stopped": self._stopped,
+            "products": products,
+            "connection": {
+                "waiting_seconds": seconds_until(self._connect_after),
+                "backoff_seconds": round(self._connect_backoff.total_seconds()) if self._connect_backoff else None,
+                "last_failure": self._connect_error() if self._connect_failure else None,
+            },
+            "availability": {
+                "checked": _iso(self._publishing_checked),
+                "error": self._publishing_error,
+                "publishing": len(self._publishing),
+            },
+        }
+
     # Internals -------------------------------------------------------------
 
     def _spawn(self, coro: Coroutine) -> asyncio.Task:

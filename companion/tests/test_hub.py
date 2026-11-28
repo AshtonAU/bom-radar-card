@@ -498,6 +498,35 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.bom.checks, self.bom.sessions), (0, []))
         self.assertEqual(hub._tasks, set())
 
+    async def test_diagnostics_describe_products_backoff_and_availability(self) -> None:
+        hub = self.make_hub()
+        self.assertEqual(hub.diagnostics()["products"], {})
+        await hub.manifest("IDR043")
+        await hub.catalogue()
+        report = hub.diagnostics()
+        self.assertEqual(report["catalogue_products"], len(CATALOGUE))
+        product = report["products"]["IDR043"]
+        self.assertEqual((product["status"], product["frames"], product["newest_frame"], product["last_error"]),
+                         ("ok", 1, "2026-11-21T05:34:00Z", None))
+        self.assertEqual(product["overlays"], sorted(station.STATIC_LAYERS))
+        self.assertFalse(product["fetching"])
+        self.assertEqual(report["connection"], {"waiting_seconds": None, "backoff_seconds": None, "last_failure": None})
+        self.assertEqual(report["availability"]["publishing"], 1)
+
+        # A refused login shows up as the reason nothing is updating.
+        self.bom.fail = ftplib.error_perm("530 Too many users")
+        self.now += timedelta(minutes=7)
+        await hub.tick()
+        report = hub.diagnostics()
+        self.assertEqual(report["connection"]["last_failure"], "error_perm: 530 Too many users")
+        self.assertEqual(report["connection"]["backoff_seconds"], 60)
+        self.assertEqual(report["products"]["IDR043"]["last_error"], "error_perm: 530 Too many users")
+        self.assertEqual(report["products"]["IDR043"]["frames"], 1, "the cached frame is kept")
+        import json
+        json.dumps(report)  # Home Assistant serialises diagnostics as JSON
+        await hub.stop()
+        self.assertTrue(hub.diagnostics()["stopped"])
+
     async def test_every_task_is_created_by_the_factory_given_to_start(self) -> None:
         created = []
 
