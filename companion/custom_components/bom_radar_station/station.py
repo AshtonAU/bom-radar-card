@@ -30,9 +30,12 @@ COORDINATES_DIR = "/anon/gen/radar_transparencies/coordinates"
 FTP_TIMEOUT_SECONDS = 20
 CATALOGUE_PATH = Path(__file__).with_name("catalogue.json")
 
-# BOM publishes a station frame every five or six minutes. A short history is
-# enough for the card's nine-frame loop; everything else stays on BOM's server.
-MAX_FRAMES = 10
+# BOM publishes a station frame every five or six minutes and keeps roughly
+# 85 to 130 minutes of them. Two hours is the longest loop the card plays.
+MAX_FRAMES = 24
+# Frames further than this behind the newest listed frame are not part of the
+# current loop. BOM's directory holds the odd frame file that is years old.
+MAX_LOOP_SPAN = timedelta(hours=3)
 MAX_IMAGE_BYTES = 256 * 1024
 MAX_COORDINATES_BYTES = 4 * 1024
 PRODUCT_IMAGE_SIZE = 512
@@ -368,10 +371,15 @@ def _nlst(ftp: ftplib.FTP, pattern: str) -> list[str]:
 def _list_frames(ftp: ftplib.FTP, product: StationProduct) -> list[tuple[str, str]]:
     frames: dict[str, str] = {}
     latest = datetime.now(UTC) + CLOCK_SKEW_ALLOWANCE
+    issued_at: dict[str, datetime] = {}
     for name in _nlst(ftp, f"{product.product_id}.T.*"):
         issued = parse_frame_name(name, product.product_id)
         if issued is not None and issued <= latest:
             frames[frame_id(issued)] = name
+            issued_at[frame_id(issued)] = issued
+    if issued_at:
+        earliest = max(issued_at.values()) - MAX_LOOP_SPAN
+        frames = {identifier: name for identifier, name in frames.items() if issued_at[identifier] >= earliest}
     return sorted(frames.items())[-MAX_FRAMES:]
 
 
