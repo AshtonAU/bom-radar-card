@@ -118,9 +118,9 @@ const MAX_DISPLAY_ZOOM = 8;
 const MAX_OVERZOOM_DISPLAY_ZOOM = 10;
 const MAX_MAP_HEIGHT = 4096;
 const MAX_TIMEOUT_DELAY_MS = 2147483647;
+const RADAR_REFRESH_INTERVAL_MS = 300000;
 // A card that keeps failing to initialise retries on this schedule instead of
 // on every Home Assistant state update.
-const RADAR_REFRESH_INTERVAL_MS = 300000;
 const INIT_RETRY_BASE_MS = 5000;
 const INIT_RETRY_MAX_MS = 60000;
 const BASEMAP_STYLE_AUTO = 'auto';
