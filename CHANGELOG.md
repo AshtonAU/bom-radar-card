@@ -13,7 +13,10 @@
   the custom centre or home location with an explanation in the editor.
 - Add experimental, optional station radar imagery (`station_product`, **Map →
   Radar view → Station radar**; the editor offers the choice once the
-  integration below is set up, so other cards and editors are unchanged): any radar's own BOM rain product at 512, 256, 128 or 64 km
+  integration below is set up, so other cards and editors are unchanged).
+  Station cards play a longer loop than the national map: 18 frames (about 90
+  minutes) by default and up to 24 (about two hours), from the 90 minutes to
+  two hours of frames BOM keeps. In detail: any radar's own BOM rain product at 512, 256, 128 or 64 km
   where BOM offers it (253 products across 68 radars), at its native square
   aspect ratio with BOM's range rings and place names and playback by issued
   times. New selections default to 128 km, and a range picker lists only that
@@ -64,6 +67,9 @@
   draw the controls on their own layer so playback does not repaint them. This
   targets the flickering controls reported on busy Safari dashboards (#30); it
   could not be reproduced locally, so it is unconfirmed until tested there.
+- BOM Radar Station integration: keep two hours of frames instead of ten
+  frames, ignore the stray years-old frame files BOM's feed holds for some
+  radars, and add downloadable diagnostics.
 - BOM Radar Station integration: an empty frame listing no longer discards the
   cached frames; a session that fails part-way keeps what it had fetched; a
   product whose fetch is running is never evicted; requests during unload are

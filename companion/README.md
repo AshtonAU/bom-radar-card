@@ -32,7 +32,7 @@ Assistant's own authenticated API, so they work wherever your dashboard does.
   checked after 1, 2, 4, 8 and then every 10 minutes, and returns to the
   five-minute cadence as soon as a fresh frame arrives. Dashboards asking for
   the manifest never trigger extra FTP sessions.
-- **Bounded memory.** At most 10 frames (a few KB each) and four
+- **Bounded memory.** At most 24 frames, two hours (a few KB each), and four
   overlays per active product. Nothing is written to `/config/www`, and
   nothing is served without Home Assistant authentication.
 
@@ -73,6 +73,14 @@ Gambier and Karratha (all ranges), and the 64 km products for Halls Creek,
 Katherine and Bairnsdale. Cards can still
 select them; they show the labelled national mosaic until BOM publishes them.
 Regenerate the catalogue with `scripts/station_catalogue.py`.
+
+## Troubleshooting
+
+**Settings → Devices & services → BOM Radar Station → ⋮ → Download
+diagnostics** saves what the integration is fetching: each product in use, how
+many frames it holds and how old they are, its last error, and whether
+connections to BOM are being held back after a failure. It contains no
+credentials or personal data; attach it to a bug report.
 
 ## Endpoints
 
