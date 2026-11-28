@@ -5790,3 +5790,106 @@ test('editor round-trips forecast frame spacing and omits the default from saved
   editor.setConfig(issueConfig({ layer: 'reflectivity' }));
   assert.match(editor.shadowRoot.innerHTML, /Applies to 3-hourly forecast layers/);
 });
+
+test('a station card plays 90 minutes by default and up to two hours, while the national map keeps nine frames', async () => {
+  // BOM holds 22 station frames here (it keeps between 18 and about 26).
+  const startStation = async (overrides) => {
+    const harness = createHarness();
+    const api = createStationApi();
+    api.frames = stationFrames(22);
+    const config = stationConfig(overrides);
+    delete config.frame_count;
+    Object.assign(config, overrides);
+    const card = new harness.Card();
+    card.setConfig(config);
+    card.hass = api.decorate(issueHass());
+    setConnected(card, true);
+    await flushLong(() => card._committedSource === 'station' &&
+      card.shadowRoot.getElementById('loading')?.classList.contains('hidden'), 'station card did not start');
+    return { harness, api, card };
+  };
+
+  // No frame_count: 18 frames, 85 minutes from first to last.
+  let { api, card } = await startStation({});
+  assert.equal(card._config.frame_count, 18);
+  assert.equal(card._timestamps.length, 18);
+  assert.equal(timeline(card).children.length, 18);
+  assert.deepEqual(card._timestamps, api.frames.slice(-18).map((frame) => frame.time), 'the newest 18 frames');
+  assert.equal((Date.parse(card._timestamps.at(-1)) - Date.parse(card._timestamps[0])) / 60_000, 85);
+  setConnected(card, false);
+
+  // Asking for the maximum plays everything BOM has, up to 24.
+  ({ api, card } = await startStation({ frame_count: 24 }));
+  assert.equal(card._timestamps.length, 22, 'all 22 available frames');
+  setConnected(card, false);
+  ({ card } = await startStation({ frame_count: 99 }));
+  assert.equal(card._config.frame_count, 24, 'clamped to two hours');
+  setConnected(card, false);
+  ({ card } = await startStation({ frame_count: 6 }));
+  assert.equal(card._timestamps.length, 6, 'a shorter loop is honoured');
+  setConnected(card, false);
+
+  // When station imagery is unavailable the fallback mosaic has the national nine.
+  const harness = createHarness();
+  const offline = createStationApi();
+  offline.missing = true;
+  const fallback = new harness.Card();
+  const config = stationConfig();
+  delete config.frame_count;
+  fallback.setConfig(config);
+  fallback.hass = offline.decorate(issueHass());
+  setConnected(fallback, true);
+  await flushLong(() => fallback._committedSource === 'mosaic' && timeline(fallback)?.children.length === 9,
+    'fallback mosaic did not load nine frames');
+  assert.equal(fallback._config.frame_count, 18);
+  assert.equal(fallback._timestamps.length, 9);
+  setConnected(fallback, false);
+
+  // A national card never asks BOM for more than nine frames, whatever is saved.
+  const national = await initializeCard(createHarness(), { ...issueConfig(), frame_count: 9 });
+  national.setConfig({ ...issueConfig(), frame_count: 24 });
+  assert.equal(national._config.frame_count, 9);
+  setConnected(national, false);
+});
+
+test('editor moves the loop length with the radar view and offers the longer station loop', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  const emitted = [];
+  editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  editor.setConfig(issueConfig());
+  const frames = () => editor.shadowRoot.getElementById('frame_count');
+  assert.equal(frames().value, '9');
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="9"/);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /frame-count-help/);
+
+  // A full national loop becomes the 90-minute station default.
+  chooseRadioView(editor, 'station');
+  assert.equal(emitted.at(-1).frame_count, 18);
+  assert.equal(frames().value, '18');
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24"/);
+  assert.match(editor.shadowRoot.innerHTML, /Station radar plays up to 24 frames, about two hours/);
+
+  // The station loop can be set to its two-hour maximum.
+  frames().value = '24';
+  frames().dispatchEvent({ type: 'change', target: frames() });
+  assert.equal(emitted.at(-1).frame_count, 24);
+
+  // Back on the national map the loop fits BOM's nine frames.
+  chooseRadioView(editor, 'national');
+  assert.equal(emitted.at(-1).frame_count, 9);
+  assert.equal(frames().value, '9');
+
+  // A deliberately short loop is kept in both directions.
+  frames().value = '4';
+  frames().dispatchEvent({ type: 'change', target: frames() });
+  chooseRadioView(editor, 'station');
+  assert.equal(emitted.at(-1).frame_count, 4);
+  chooseRadioView(editor, 'national');
+  assert.equal(emitted.at(-1).frame_count, 4);
+
+  // A station card saved without a frame count shows its 18-frame default.
+  editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713' });
+  assert.equal(frames().value, '18');
+});

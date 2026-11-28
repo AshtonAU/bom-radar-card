@@ -119,6 +119,12 @@ const MAX_OVERZOOM_DISPLAY_ZOOM = 10;
 const MAX_MAP_HEIGHT = 4096;
 const MAX_TIMEOUT_DELAY_MS = 2147483647;
 const RADAR_REFRESH_INTERVAL_MS = 300000;
+// BOM's national products hold nine frames. Its station feed holds roughly 85
+// to 130 minutes of five-minute frames, so station cards play 90 minutes by
+// default and up to two hours.
+const MAX_MOSAIC_FRAMES = 9;
+const DEFAULT_STATION_FRAMES = 18;
+const MAX_STATION_FRAMES = 24;
 // A card that keeps failing to initialise retries on this schedule instead of
 // on every Home Assistant state update.
 const INIT_RETRY_BASE_MS = 5000;
@@ -1636,7 +1642,9 @@ class BomRadarCard extends HTMLElement {
       center_latitude: parseOptionalFiniteNumber(config.center_latitude),
       center_longitude: parseOptionalFiniteNumber(config.center_longitude),
       zoom_level: clampNumber(config.zoom_level, 7, MIN_MAP_ZOOM, maxDisplayZoom),
-      frame_count: clampInteger(config.frame_count, 9, 1, 9),
+      frame_count: stationProduct
+        ? clampInteger(config.frame_count, DEFAULT_STATION_FRAMES, 1, MAX_STATION_FRAMES)
+        : clampInteger(config.frame_count, MAX_MOSAIC_FRAMES, 1, MAX_MOSAIC_FRAMES),
       forecast_step_hours: normalizeForecastStepHours(config.forecast_step_hours),
       frame_delay: clampPositiveInteger(config.frame_delay, 500, 100, MAX_TIMEOUT_DELAY_MS),
       restart_delay: clampPositiveInteger(config.restart_delay, 1500, 500, MAX_TIMEOUT_DELAY_MS),
@@ -2658,8 +2666,9 @@ class BomRadarCard extends HTMLElement {
       this._getMosaicLayerKey() === layerKey &&
       !(this._committedSource === 'station' && this._stationFresh)
     );
+    // A station card's fallback mosaic has at most the national nine frames.
     const timestamps = await getLayerTimestamps(
-      layerConfig, this._config.frame_count, isCurrent,
+      layerConfig, Math.min(this._config.frame_count, MAX_MOSAIC_FRAMES), isCurrent,
       getForecastFrameStride(layerConfig, this._config.forecast_step_hours),
     );
 
@@ -3679,6 +3688,11 @@ class BomRadarCardEditor extends HTMLElement {
     const rainfallForecastSelected = activeEditorLayer.startsWith('forecast_rain_');
     const radarCoverageAvailable = supportsRadarCoverageLayer(activeEditorLayer);
     const blitzLoaded = isBlitzortungLoaded(this._hass);
+    // A station card plays BOM's longer station history.
+    const stationFrames = Boolean(getStationProduct(cfg.station_product));
+    const frameCount = stationFrames
+      ? clampInteger(cfg.frame_count, DEFAULT_STATION_FRAMES, 1, MAX_STATION_FRAMES)
+      : clampInteger(cfg.frame_count, MAX_MOSAIC_FRAMES, 1, MAX_MOSAIC_FRAMES);
     const additionalBomReferenceLayers = Object.entries(BOM_REFERENCE_OVERLAY_STYLES)
       .filter(([key]) => !['state_borders', 'towns_and_cities'].includes(key));
     this.shadowRoot.innerHTML = `
@@ -3869,7 +3883,8 @@ class BomRadarCardEditor extends HTMLElement {
           </div>
           <div class="row">
             <label for="frame_count">Frames per loop</label>
-            <input type="number" id="frame_count" min="1" max="9" value="${escapeHtml(cfg.frame_count || 9)}">
+            <input type="number" id="frame_count" min="1" max="${stationFrames ? MAX_STATION_FRAMES : MAX_MOSAIC_FRAMES}" ${stationFrames ? 'aria-describedby="frame-count-help"' : ''} value="${escapeHtml(frameCount)}">
+            ${stationFrames ? `<div class="help-text" id="frame-count-help">Station radar plays up to ${MAX_STATION_FRAMES} frames, about two hours. BOM keeps between 90 minutes and two hours, so ${DEFAULT_STATION_FRAMES} frames always fill.</div>` : ''}
           </div>
           <div class="row">
             <label for="forecast_step_hours">Forecast frames</label>
@@ -3879,7 +3894,7 @@ class BomRadarCardEditor extends HTMLElement {
               ).join('')}
             </select>
             <div class="help-text" id="forecast-step-help">${describeForecastSpan(
-              getBomLayerConfig(activeEditorLayer), clampInteger(cfg.frame_count, 9, 1, 9), normalizeForecastStepHours(cfg.forecast_step_hours),
+              getBomLayerConfig(activeEditorLayer), Math.min(frameCount, MAX_MOSAIC_FRAMES), normalizeForecastStepHours(cfg.forecast_step_hours),
             )}</div>
           </div>
           <div class="row-inline">
@@ -4328,12 +4343,13 @@ class BomRadarCardEditor extends HTMLElement {
         delete config.station_product;
         const station = getRadarStation(parseStationProductId(saved)?.radarId);
         if (station) config.radar_station = station.id;
+        return 'national';
       }
       if (picked !== undefined) {
         if (picked === '') delete config.radar_station;
         else config.radar_station = picked;
       }
-      return;
+      return null;
     }
     const publishing = this._stationStatus?.publishing ?? null;
     if (!wasStation) {
@@ -4344,7 +4360,7 @@ class BomRadarCardEditor extends HTMLElement {
         getRadarStation('4');
       config.station_product = getStationProductId(start.id, getDefaultStationRange(start.id, publishing));
       delete config.radar_station;
-      return;
+      return 'station';
     }
     if (picked) {
       // Keep the chosen range where the new radar offers it.
@@ -4360,6 +4376,7 @@ class BomRadarCardEditor extends HTMLElement {
         delete config.radar_station;
       }
     }
+    return null;
   }
 
   _toggle(id, label, checked, describedBy = '') {
@@ -4379,7 +4396,7 @@ class BomRadarCardEditor extends HTMLElement {
 
     const get = (id) => this.shadowRoot.getElementById(id);
 
-    this._applyRadarSource(config, source);
+    const viewChange = this._applyRadarSource(config, source);
 
     const layer = get('layer');
     if (layer) config.layer = layer.value;
@@ -4510,6 +4527,15 @@ class BomRadarCardEditor extends HTMLElement {
         config[id] = type === 'int' ? parseInt(el.value) : parseFloat(el.value) / (type === 'percent' ? 100 : 1);
       }
     });
+
+    // Switching view moves the loop length with it: a full national loop
+    // becomes the station default, and a station loop fits the national nine.
+    // A shorter loop someone chose is kept.
+    if (viewChange === 'station' && !(config.frame_count < MAX_MOSAIC_FRAMES)) {
+      config.frame_count = DEFAULT_STATION_FRAMES;
+    } else if (viewChange === 'national' && config.frame_count > MAX_MOSAIC_FRAMES) {
+      config.frame_count = MAX_MOSAIC_FRAMES;
+    }
 
     const toggleFields = [
       'auto_hide_controls', 'lock_map',
