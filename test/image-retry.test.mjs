@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { loadImageWithRetry } from '../src/image-retry.js';
+import { TILE_FAILED, TILE_LOADED, loadImageWithRetry } from '../src/image-retry.js';
 
 function createImage() {
   const assignedSources = [];
@@ -103,4 +103,25 @@ test('does not retry after Leaflet removes a tile without replacing its handlers
     'https://example.test/tile.png',
     'data:image/gif;base64,leaflet-empty-image',
   ]);
+});
+
+test('reports whether the tile loaded or exhausted its retry', () => {
+  const loadedImage = createImage();
+  const outcomes = [];
+  loadImageWithRetry(loadedImage, 'https://example.test/dry.png', 'data:fallback', (outcome) => outcomes.push(outcome), {
+    schedule: () => {},
+  });
+  loadedImage.onload();
+  assert.deepEqual(outcomes, [TILE_LOADED], 'a transparent dry-weather tile still loaded');
+
+  const failedImage = createImage();
+  const scheduled = [];
+  loadImageWithRetry(failedImage, 'https://example.test/tile.png', 'data:fallback', (outcome) => outcomes.push(outcome), {
+    schedule: (callback) => scheduled.push(callback),
+  });
+  failedImage.onerror();
+  scheduled[0]();
+  failedImage.onerror();
+  assert.deepEqual(outcomes, [TILE_LOADED, TILE_FAILED]);
+  assert.equal(failedImage.onload, null, 'the fallback placeholder cannot later report a load');
 });

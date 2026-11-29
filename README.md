@@ -552,7 +552,16 @@ The card renders BOM's 256×256 PNG time-series tiles over the selected basemap:
    window by one cadence while preserving its frame count. Broad or ambiguous
    network failures leave the generated schedule unchanged.
 3. Load one tile layer per frame and animate through them locally.
-4. Refresh the timestamps and layers every five minutes.
+4. Refresh the timestamps and layers every five minutes. Replacement frames
+   load hidden behind the visible ones; the imagery, product label and time
+   change together only once the replacement frame for the current view has
+   fully loaded.
+5. Treat a frame as usable only when every weather tile in view has loaded.
+   A dry tile is a valid transparent image; a tile that fails after one retry
+   makes its frame unavailable. Tiles Leaflet keeps just outside the view do
+   not count. Playback skips unavailable or still-loading frames, and neither
+   can be selected on the timeline: unavailable frames appear dotted and
+   loading frames dimmed until they are ready.
 
 Providers with separate label tiles render those labels above the weather overlay. BOM reference overlays are also kept above weather tiles so borders and districts remain readable.
 
@@ -593,6 +602,15 @@ Upgrade to v1.11.0 or later and hard-refresh the browser. This release retains t
 ### A CARTO basemap is watermarked, or a Stadia Maps or Esri basemap is blank
 
 The BOM weather layer and third-party basemap are separate services. A CARTO `API KEY REQUIRED` watermark means its free `carto_api_key` is missing or invalid; add a valid key and hard-refresh to discard cached tiles. For Stadia Maps or Esri, add the selected provider's `basemap_api_key` or configure supported domain authentication. If browser developer tools show a `401` or `403` tile response, check that the exact Home Assistant hostname is allowed. BOM remains the no-key alternative.
+
+### The card says "Not updated" or "BOM imagery unavailable"
+
+**Not updated · 20 min old** means the latest refresh could not load new
+imagery, usually because the network or BOM's service was unavailable. The card
+keeps showing the last complete frames with their real observation times, and
+the age shows how old the newest of them is. **BOM imagery unavailable ·
+retrying** appears when no complete imagery has loaded for the current view.
+Both clear automatically after the next successful five-minute refresh.
 
 ### The timeline shows fewer frames than requested
 

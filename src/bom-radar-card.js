@@ -19,8 +19,21 @@ import {
   removeLightningLayers,
 } from './lightning.js';
 import { getFixedHeightGridOptions } from './grid-options.js';
-import { loadImageWithRetry } from './image-retry.js';
+import { TILE_FAILED, TILE_OUT_OF_BOUNDS, loadImageWithRetry } from './image-retry.js';
 import { createResizeGuardedMap, invalidateMapSizeIfVisible } from './map-resize.js';
+import {
+  FRAME_FAILED,
+  FRAME_PENDING,
+  FRAME_READY,
+  createFrameCommitWaiter,
+  createShiftedTileBounds,
+  findNearestReadyFrame,
+  findNextPlayableFrame,
+  formatDataAge,
+  getFrameStateFromTiles,
+  getVisibleTileKeys,
+  hasPlayableFrameAfter,
+} from './radar-frames.js';
 import {
   RADAR_COVERAGE_TILE_OPTIONS,
   RADAR_COVERAGE_TILE_URL,
@@ -719,7 +732,7 @@ ha-card {
   background: var(--bom-track);
   transition: background 0.15s;
 }
-.frame-dot:hover::after { background: var(--bom-muted); }
+.frame-dot:not([aria-disabled="true"]):hover::after { background: var(--bom-muted); }
 .play-btn:focus-visible, .frame-dot:focus-visible, .bom-layer-option:focus-visible,
 .bom-layer-close:focus-visible, .bom-layer-body:focus-visible {
   outline: 2px solid var(--bom-ui-accent-color, #F8FAFC);
@@ -732,6 +745,62 @@ ha-card {
 }
 .frame-dot.past::after {
   background: color-mix(in srgb, var(--bom-ui-accent-color, #F8FAFC) 25%, transparent);
+}
+.frame-dot.unavailable {
+  cursor: default;
+}
+.frame-dot.pending {
+  cursor: progress;
+}
+.frame-dot.pending::after {
+  opacity: 0.45;
+}
+.frame-dot.unavailable::after {
+  background: repeating-linear-gradient(90deg, var(--bom-track) 0 2px, transparent 2px 4px);
+}
+
+/* Refresh status: shown only when imagery is not current or not available */
+.radar-status {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
+  padding: 3px 9px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: var(--bom-chrome-background);
+  border: 1px solid var(--bom-border);
+  border-radius: var(--bom-badge-radius);
+  box-shadow: var(--bom-shadow);
+  color: var(--bom-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.radar-status::before {
+  content: '';
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning-color, #e59b0c);
+}
+.radar-status[data-state="unavailable"]::before {
+  background: var(--bom-error);
+}
+.card-content.has-playback .radar-status {
+  bottom: calc(var(--bom-control-size) + 20px);
+}
+.card-content.has-stale-radar .time-label {
+  color: var(--warning-color, #e59b0c);
 }
 
 /* Time label */
@@ -979,8 +1048,17 @@ function getBomTileUrlForCoords(layerId, tileMatrixSet, coords, time) {
   return bomTileUrl(layerId, tileMatrixSet, coords.z, col, row, time);
 }
 
-function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}) {
+// Leaflet layer events after which a frame's readiness may have changed. A pan
+// or zoom that only reuses retained tiles fires none of these; the map's
+// `moveend` covers that case.
+const FRAME_STATE_EVENTS = 'tileloadstart tileload tileerror tileunload tileabort load';
+
+function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}, onFrameStateChange = null) {
   const BomTileLayer = L.TileLayer.extend({
+    ...createShiftedTileBounds(L, (z) => {
+      const offset = getTileOffset(tileMatrixSet, z);
+      return offset ? { x: offset.xShiftPx, y: offset.yShiftPx } : null;
+    }),
     getTileUrl: function(coords) {
       return getBomTileUrlForCoords(layerId, tileMatrixSet, coords, time);
     },
@@ -992,18 +1070,40 @@ function createBomTileLayer(L, layerId, tileMatrixSet, time, options = {}) {
         tile.style.marginLeft = `${offset.xShiftPx}px`;
         tile.style.marginTop = `${offset.yShiftPx}px`;
       }
+      // Record the outcome on the tile before Leaflet is told, so listeners see
+      // it. A failed tile is reported to Leaflet as an error and stays hidden.
+      const report = (outcome) => {
+        tile.dataset.bomTile = outcome;
+        done(outcome === TILE_FAILED ? new Error('BOM weather tile unavailable') : null, tile);
+      };
       const url = this.getTileUrl(coords);
       if (!url) {
         tile.src = TRANSPARENT_PIXEL;
-        setTimeout(() => done(null, tile), 0);
+        setTimeout(() => report(TILE_OUT_OF_BOUNDS), 0);
         return tile;
       }
-      loadImageWithRetry(tile, url, TRANSPARENT_PIXEL, () => done(null, tile));
+      loadImageWithRetry(tile, url, TRANSPARENT_PIXEL, report);
       return tile;
+    },
+    getBomFrameState: function() {
+      return getFrameStateFromTiles(this._tiles, getVisibleTileKeys(this), (tile) => tile?.dataset?.bomTile);
     },
   });
 
-  return new BomTileLayer('', options);
+  const layer = new BomTileLayer('', options);
+  if (onFrameStateChange) layer.on(FRAME_STATE_EVENTS, () => onFrameStateChange(layer));
+  return layer;
+}
+
+function getLayerFrameState(layer) {
+  return typeof layer?.getBomFrameState === 'function' ? layer.getBomFrameState() : FRAME_READY;
+}
+
+class RadarImageryUnavailableError extends Error {
+  constructor(layerName) {
+    super(`No usable ${layerName} imagery loaded for the current view`);
+    this.name = 'RadarImageryUnavailableError';
+  }
 }
 
 function formatLayerTimestamp(layerConfig, timestampValue) {
@@ -1232,6 +1332,14 @@ class BomRadarCard extends HTMLElement {
     this._previousDisplayZoom = null;
     this._initToken = 0;
     this._radarLoadToken = 0;
+    this._radarRebuildToken = 0;
+    // Frame sets being prepared behind the committed (visible) set.
+    this._pendingRadarBatches = new Set();
+    this._radarLoadAttempted = false;
+    this._radarUpdateFailed = false;
+    this._radarCommittedAt = null;
+    this._radarFrameSyncQueued = false;
+    this._controlsReady = false;
     this._resolvedBasemapStyle = null;
     this._lightning = null;
   }
@@ -1487,6 +1595,7 @@ class BomRadarCard extends HTMLElement {
       this._map.attributionControl.setPrefix(false);
     }
     this._lastRadarDisplayZoom = this._map.getZoom();
+    this._map.on('moveend', () => this._handleRadarViewChange());
     this._scheduleMapResize();
 
     // Add zoom control to top-right
@@ -1515,10 +1624,17 @@ class BomRadarCard extends HTMLElement {
     }
     L.tileLayer(basemapConfig.baseUrl, baseLayerOptions).addTo(this._map);
 
-    // Load radar data (middle layer)
+    // Load radar data (middle layer). If no usable imagery arrives, the card
+    // still finishes setting up so its unavailable state is visible and the
+    // regular refresh can recover without a reload.
     const radarLoadToken = ++this._radarLoadToken;
-    const loadedRadar = await this._loadRadarData(L, initToken, radarLoadToken);
-    if (!loadedRadar || !this._isCurrentInit(initToken) || !this._map) return;
+    try {
+      await this._loadRadarData(L, initToken, radarLoadToken);
+    } catch (error) {
+      if (!(error instanceof RadarImageryUnavailableError)) throw error;
+      console.warn('BOM Radar Card: Weather imagery unavailable at startup', error);
+    }
+    if (!this._isCurrentInit(initToken) || !this._map) return;
 
     this._addBomReferenceLayers(L);
 
@@ -1583,17 +1699,14 @@ class BomRadarCard extends HTMLElement {
       this._autoHideControls?.release('zoom');
       const nextZoom = this._map?.getZoom();
       const previousZoom = this._previousDisplayZoom ?? nextZoom;
-
-      try {
-        if (this._shouldRebuildRadarOnZoom(previousZoom, nextZoom)) {
-          await this._rebuildRadarLayers();
-        }
-      } finally {
-        this._lastRadarDisplayZoom = nextZoom;
-        this._previousDisplayZoom = null;
-        this._pendingZoomRebuild = false;
-        if (this._playing) this._startAnimation();
-      }
+      const shouldRebuild = this._shouldRebuildRadarOnZoom(previousZoom, nextZoom);
+      this._lastRadarDisplayZoom = nextZoom;
+      this._previousDisplayZoom = null;
+      this._pendingZoomRebuild = false;
+      if (this._playing) this._startAnimation();
+      // The rebuilt frames are prepared behind the visible ones; playback of
+      // the current frames continues until they are ready.
+      if (shouldRebuild) await this._rebuildRadarLayers();
     });
 
     // Handle resize
@@ -2174,18 +2287,22 @@ class BomRadarCard extends HTMLElement {
     try {
       await this._refreshData({ throwOnError: true });
     } catch (err) {
-      if (this._config.layer === layerKey) {
-        this._config.layer = hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
-          ? this._committedRadarLayerKey
-          : previousLayer;
-        this._renderTopOverlays();
-        this._syncLayerSwitcherState();
-        this._syncRadarCoverageLayer();
-        this._buildTimeline();
-        this._updateTimeLabel();
-      }
+      if (this._config.layer === layerKey) this._rollBackLayerSelection(previousLayer);
       console.warn(`BOM Radar Card: Failed to switch to layer "${layerKey}"`, err);
     }
+  }
+
+  // After a failed switch the selection returns to the product on screen, or
+  // to `fallbackLayer` when nothing has displayed yet.
+  _rollBackLayerSelection(fallbackLayer) {
+    this._config.layer = hasOwnKey(BOM_LAYERS, this._committedRadarLayerKey)
+      ? this._committedRadarLayerKey
+      : fallbackLayer;
+    this._renderTopOverlays();
+    this._syncLayerSwitcherState();
+    this._syncRadarCoverageLayer();
+    this._buildTimeline();
+    this._updateTimeLabel();
   }
 
   async _loadRadarData(
@@ -2215,54 +2332,224 @@ class BomRadarCard extends HTMLElement {
       const matchedFrame = timestamps.indexOf(resume.timestamp);
       initialFrame = matchedFrame >= 0 ? matchedFrame : Math.min(resume.index, timestamps.length - 1);
     }
-    this._replaceRadarLayers(L, layerConfig, timestamps, initialFrame, layerKey);
+    const refreshesCommittedLayer = this._committedRadarLayerKey === layerKey;
+    this._radarLoadAttempted = true;
+    let result;
+    try {
+      result = await this._prepareRadarFrames(L, layerConfig, timestamps, initialFrame, layerKey, isCurrent);
+    } catch (error) {
+      // Construction failures leave the committed frames untouched.
+      if (isCurrent() && refreshesCommittedLayer) this._markRadarUpdateFailed();
+      throw error;
+    }
+    if (result.status === 'cancelled') return false;
+    if (result.status === 'unavailable') {
+      // Keep the committed frames, their timestamps and labels. A failed
+      // refresh of the same product marks them as not updated; a failed switch
+      // to another product is rolled back by the caller.
+      if (refreshesCommittedLayer || !this._radarLayers.length) this._markRadarUpdateFailed();
+      throw new RadarImageryUnavailableError(layerConfig.name);
+    }
+    this._commitRadarFrames(result.batch, result.index);
     this._resumeFrame = null;
-    this._syncRadarCoverageLayer(L);
-    this._renderTopOverlays();
-    this._syncLayerSwitcherState();
-    this._updateTimeline();
-    this._updateTimeLabel();
     return true;
   }
 
-  _replaceRadarLayers(
-    L,
-    layerConfig,
-    timestamps = this._timestamps,
-    currentFrame = this._currentFrame,
-    layerKey = this._config.layer,
-  ) {
-    const activeFrame = Math.min(currentFrame, timestamps.length - 1);
-    const previousLayers = this._radarLayers;
-    const nextLayers = [];
+  // Add a complete frame set behind the committed one. Every frame starts
+  // hidden; nothing visible changes until `_commitRadarFrames`.
+  async _prepareRadarFrames(L, layerConfig, timestamps, preferredFrame, layerKey, isCurrent, kind = 'load') {
+    // A newer load or rebuild supersedes an older one of the same kind.
+    this._cancelPendingRadarFrames(kind);
+    const preferred = Math.max(0, Math.min(preferredFrame, timestamps.length - 1));
+    const layers = new Array(timestamps.length);
+    const batch = { kind, layers, timestamps, layerKey, waiter: null };
+    const onFrameStateChange = (layer) => {
+      batch.waiter?.evaluate();
+      this._handleCommittedFrameStateChange(layer);
+    };
 
     try {
-      for (let i = 0; i < timestamps.length; i++) {
-        const time = timestamps[i];
-        const layer = createBomTileLayer(L, layerConfig.id, layerConfig.tileMatrixSet, time, {
-          opacity: i === activeFrame ? this._config.radar_opacity : 0,
+      // Request the frame that will be shown first ahead of the others.
+      const order = [preferred, ...timestamps.keys()].filter((index, position, all) => all.indexOf(index) === position);
+      for (const index of order) {
+        layers[index] = createBomTileLayer(L, layerConfig.id, layerConfig.tileMatrixSet, timestamps[index], {
+          opacity: 0,
           maxZoom: this._config.max_display_zoom,
           maxNativeZoom: MAX_BOM_NATIVE_ZOOM,
           minZoom: MIN_MAP_ZOOM,
-        });
-        nextLayers.push(layer);
-        layer.addTo(this._map);
+        }, onFrameStateChange);
+        layers[index].addTo(this._map);
       }
       this._syncReferenceLayerOrder();
     } catch (error) {
-      nextLayers.forEach((layer) => {
-        if (this._map?.hasLayer(layer)) this._map.removeLayer(layer);
-      });
+      this._removeRadarLayers(layers);
       throw error;
     }
 
-    previousLayers.forEach((layer) => {
-      if (this._map.hasLayer(layer)) this._map.removeLayer(layer);
+    batch.waiter = createFrameCommitWaiter({
+      preferredIndex: preferred,
+      // A hidden card (zero-size map) has no view to misrepresent and may need
+      // no tiles at all; its frames load normally once it becomes visible.
+      getStates: () => (this._mapHasVisibleArea() ? layers.map(getLayerFrameState) : layers.map(() => FRAME_READY)),
     });
-    this._radarLayers = nextLayers;
-    this._timestamps = timestamps;
-    this._currentFrame = activeFrame;
-    this._committedRadarLayerKey = layerKey;
+    this._pendingRadarBatches.add(batch);
+    batch.waiter.evaluate();
+    const outcome = await batch.waiter.promise;
+    this._pendingRadarBatches.delete(batch);
+
+    if (outcome.status !== 'ready' || !isCurrent()) {
+      this._removeRadarLayers(layers);
+      return { status: outcome.status === 'unavailable' && isCurrent() ? 'unavailable' : 'cancelled' };
+    }
+    return { status: 'ready', batch, index: outcome.index };
+  }
+
+  // Swap the prepared frame set in as one step: imagery, product label,
+  // timestamps and timeline change together.
+  _commitRadarFrames(batch, frameIndex) {
+    const previousLayers = this._radarLayers;
+    batch.layers.forEach((layer, index) => {
+      layer.setOpacity(index === frameIndex ? this._config.radar_opacity : 0);
+    });
+    this._radarLayers = batch.layers;
+    this._timestamps = batch.timestamps;
+    this._currentFrame = frameIndex;
+    this._committedRadarLayerKey = batch.layerKey;
+    this._removeRadarLayers(previousLayers);
+    this._radarUpdateFailed = false;
+    this._radarCommittedAt = Date.now();
+
+    // A zoom rebuild re-renders the displayed product; product-dependent
+    // overlays only change when a load commits (possibly another product).
+    if (batch.kind === 'load') {
+      this._syncRadarCoverageLayer();
+      this._renderTopOverlays();
+      this._syncLayerSwitcherState();
+    }
+    // During startup the playback controls build the timeline once ready.
+    if (this._controlsReady) this._buildTimeline();
+    this._updateTimeLabel();
+    this._syncRadarStatus();
+    if (this._playing && this._animationTimer) this._startAnimation();
+  }
+
+  _removeRadarLayers(layers) {
+    layers.forEach((layer) => {
+      if (layer && this._map?.hasLayer(layer)) this._map.removeLayer(layer);
+    });
+  }
+
+  _cancelPendingRadarFrames(kind = null) {
+    for (const batch of [...this._pendingRadarBatches]) {
+      if (kind && batch.kind !== kind) continue;
+      batch.waiter?.cancel();
+      this._pendingRadarBatches.delete(batch);
+    }
+  }
+
+  _getFrameStates() {
+    return this._radarLayers.map(getLayerFrameState);
+  }
+
+  _mapHasVisibleArea() {
+    const size = this._map?.getSize?.();
+    return !size || (size.x > 0 && size.y > 0);
+  }
+
+  _handleCommittedFrameStateChange(layer) {
+    if (this._radarLayers.includes(layer)) this._queueCommittedFrameSync();
+  }
+
+  // The visible tiles change with every pan or zoom, even when Leaflet only
+  // reuses tiles it retained and reports no tile events. Each tile layer
+  // updates in its own `moveend` handler, so evaluate once they all have.
+  _handleRadarViewChange() {
+    Promise.resolve().then(() => {
+      for (const batch of this._pendingRadarBatches) batch.waiter?.evaluate();
+      this._queueCommittedFrameSync();
+    });
+  }
+
+  _queueCommittedFrameSync() {
+    if (this._radarFrameSyncQueued) return;
+    // Leaflet reports every tile; coalesce them into one UI update.
+    this._radarFrameSyncQueued = true;
+    Promise.resolve().then(() => {
+      this._radarFrameSyncQueued = false;
+      this._syncCommittedFrameStates();
+    });
+  }
+
+  _syncCommittedFrameStates() {
+    if (!this._map || !this._radarLayers.length) return;
+    const states = this._getFrameStates();
+    // A displayed frame that can no longer cover the view (for example after a
+    // pan into tiles that failed) gives way to the nearest usable frame, so
+    // the time label always describes imagery that is actually on screen.
+    if (states[this._currentFrame] === FRAME_FAILED) {
+      const fallback = findNearestReadyFrame(states, this._currentFrame);
+      if (fallback >= 0) this._showFrame(fallback);
+    }
+    this._updateTimeline();
+    this._syncRadarStatus();
+  }
+
+  _markRadarUpdateFailed() {
+    this._radarUpdateFailed = true;
+    this._syncRadarStatus();
+  }
+
+  _isDisplayingObservations() {
+    const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
+    return (layerConfig.timeMode || 'past') === 'past' && (layerConfig.fallbackStepMinutes || 5) < 1440;
+  }
+
+  _getRadarStatus() {
+    if (!this._radarLayers.length) return this._radarLoadAttempted && this._radarUpdateFailed ? 'unavailable' : 'loading';
+    const states = this._getFrameStates();
+    if (states.every((state) => state === FRAME_FAILED)) return 'unavailable';
+    if (this._radarUpdateFailed) return 'stale';
+    // A refresh can commit while its newest observation failed (for example
+    // when older frames are still cached offline); the data is then not current.
+    return this._isDisplayingObservations() && states.at(-1) === FRAME_FAILED ? 'stale' : 'ready';
+  }
+
+  _getRadarDataAgeMs() {
+    // Observations age from their newest usable frame; forecasts from their last load.
+    let reference = this._radarCommittedAt;
+    if (this._isDisplayingObservations()) {
+      const newestReady = this._getFrameStates().lastIndexOf(FRAME_READY);
+      reference = Date.parse(this._timestamps[newestReady >= 0 ? newestReady : this._timestamps.length - 1]);
+    }
+    return Number.isFinite(reference) ? Date.now() - reference : null;
+  }
+
+  _syncRadarStatus() {
+    const content = this.shadowRoot.querySelector('.card-content');
+    if (!content) return;
+    const status = this._getRadarStatus();
+    let element = content.querySelector('.radar-status');
+    content.classList.toggle('has-stale-radar', status === 'stale');
+    if (status === 'ready' || status === 'loading') {
+      element?.remove();
+      return;
+    }
+    if (!element) {
+      element = document.createElement('div');
+      element.className = 'radar-status';
+      element.setAttribute('role', 'status');
+      content.appendChild(element);
+    }
+    element.dataset.state = status;
+    if (status === 'unavailable') {
+      element.textContent = 'BOM imagery unavailable · retrying';
+      element.title = 'No usable BOM imagery has loaded for this view. The card retries with each refresh.';
+      return;
+    }
+    const age = this._getRadarDataAgeMs();
+    element.textContent = age === null ? 'Not updated'
+      : this._isDisplayingObservations() ? `Not updated · ${formatDataAge(age)} old` : `Not updated for ${formatDataAge(age)}`;
+    element.title = 'The latest refresh did not load. Showing the last complete imagery; the card retries with each refresh.';
   }
 
   _shouldRebuildRadarOnZoom(previousZoom, nextZoom) {
@@ -2272,43 +2559,74 @@ class BomRadarCard extends HTMLElement {
     return previous !== next && (previous > MAX_BOM_NATIVE_ZOOM || next > MAX_BOM_NATIVE_ZOOM);
   }
 
+  // Re-create the displayed product's frames for a zoom level crossing. The
+  // rebuild never supersedes a pending product switch or refresh: it commits
+  // only if the visible frames are still the ones it started from.
   async _rebuildRadarLayers() {
     if (!this._L || !this._map || !this._timestamps.length) return;
+    const initToken = this._initToken;
+    const rebuildToken = ++this._radarRebuildToken;
+    const sourceLayers = this._radarLayers;
     const layerKey = this._getDisplayedRadarLayerKey();
     const layerConfig = getBomLayerConfig(layerKey) || BOM_LAYERS.reflectivity;
-    this._replaceRadarLayers(this._L, layerConfig, this._timestamps, this._currentFrame, layerKey);
+    const isCurrent = () => (
+      this._isCurrentInit(initToken) &&
+      this._map &&
+      this._radarRebuildToken === rebuildToken &&
+      this._radarLayers === sourceLayers
+    );
+    try {
+      const result = await this._prepareRadarFrames(
+        this._L, layerConfig, this._timestamps, this._currentFrame, layerKey, isCurrent, 'rebuild',
+      );
+      if (result.status === 'ready') {
+        // Playback or a frame selection may have moved on while the rebuilt
+        // frames loaded. They share the committed timestamps, so keep the
+        // displayed frame, or the nearest one the rebuild can already show.
+        const nearest = findNearestReadyFrame(result.batch.layers.map(getLayerFrameState), this._currentFrame);
+        this._commitRadarFrames(result.batch, nearest >= 0 ? nearest : result.index);
+      }
+    } catch (error) {
+      console.warn('BOM Radar Card: Failed to rebuild radar frames after zoom', error);
+    }
   }
 
   async _refreshData({ throwOnError = false } = {}) {
     if (!this._L || !this._map) return;
     const refreshToken = this._initToken;
     const radarLoadToken = ++this._radarLoadToken;
-    const wasPlaying = this._playing;
     const refreshLayer = this._config.layer;
+    const isCurrent = () => (
+      this._isCurrentInit(refreshToken) &&
+      this._radarLoadToken === radarLoadToken &&
+      this._map &&
+      this._config.layer === refreshLayer
+    );
 
+    // The committed frames keep playing while the replacement is prepared.
     try {
-      if (wasPlaying) this._stopAnimation();
-      const loadedRadar = await this._loadRadarData(this._L, refreshToken, radarLoadToken);
-      if (!loadedRadar || !this._isCurrentInit(refreshToken) || !this._map) return;
-      this._buildTimeline();
+      await this._loadRadarData(this._L, refreshToken, radarLoadToken);
     } catch (err) {
       if (throwOnError) throw err;
-      console.warn('BOM Radar Card: Refresh failed', err);
+      // A timed refresh during a product switch loads the new selection and
+      // supersedes the switch's own load, so it settles the switch: a target
+      // that cannot load returns the selection to the product on screen.
+      const committedLayer = this._committedRadarLayerKey;
+      if (isCurrent() && hasOwnKey(BOM_LAYERS, committedLayer) && committedLayer !== refreshLayer) {
+        this._rollBackLayerSelection(committedLayer);
+        console.warn(`BOM Radar Card: Failed to switch to layer "${refreshLayer}"`, err);
+      } else {
+        console.warn('BOM Radar Card: Refresh failed', err);
+      }
     } finally {
-      if (
-        this._playing &&
-        this._isCurrentInit(refreshToken) &&
-        this._radarLoadToken === radarLoadToken &&
-        this._map &&
-        this._timestamps.length &&
-        this._config.layer === refreshLayer
-      ) {
+      if (this._playing && isCurrent() && this._timestamps.length) {
         this._startAnimation();
       }
     }
   }
 
   _setupControls() {
+    this._controlsReady = true;
     const playBtn = this.shadowRoot.getElementById('play-btn');
     if (playBtn) {
       playBtn.addEventListener('click', () => {
@@ -2347,14 +2665,13 @@ class BomRadarCard extends HTMLElement {
     if (!timeline) return;
 
     timeline.innerHTML = '';
-    const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
     for (let i = 0; i < this._timestamps.length; i++) {
       const dot = document.createElement('button');
-      dot.className = 'frame-dot' + (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '');
       dot.type = 'button';
-      dot.setAttribute('aria-pressed', String(i === this._currentFrame));
-      dot.setAttribute('aria-label', `Show ${formatLayerTimestamp(layerConfig, this._timestamps[i])}`);
+      // Buttons activate on click, Enter and Space alike. A frame that is still
+      // loading or failed is not selectable and leaves playback untouched.
       dot.addEventListener('click', () => {
+        if (getLayerFrameState(this._radarLayers[i]) !== FRAME_READY) return;
         this._stopAnimation();
         this._showFrame(i);
         this._playing = false;
@@ -2363,12 +2680,16 @@ class BomRadarCard extends HTMLElement {
       });
       timeline.appendChild(dot);
     }
+    this._updateTimeline();
   }
 
   _showFrame(index) {
     if (!Number.isInteger(index) || index < 0 || index >= this._radarLayers.length || !this._timestamps[index]) {
       return;
     }
+    // Only a frame that covers the view can be shown; a loading frame would
+    // read as clear weather and its time label would describe missing imagery.
+    if (getLayerFrameState(this._radarLayers[index]) !== FRAME_READY) return;
 
     for (let i = 0; i < this._radarLayers.length; i++) {
       this._radarLayers[i].setOpacity(i === index ? this._config.radar_opacity : 0);
@@ -2379,10 +2700,24 @@ class BomRadarCard extends HTMLElement {
   }
 
   _updateTimeline() {
-    const dots = this.shadowRoot.querySelectorAll('.frame-dot');
-    dots.forEach((dot, i) => {
-      dot.className = 'frame-dot' + (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '');
+    const timeline = this.shadowRoot.getElementById('timeline');
+    if (!timeline) return;
+    const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
+    const states = this._getFrameStates();
+    // Rebuilt timelines may briefly hold a different count of dots; only
+    // dots backed by a committed frame are described.
+    Array.from(timeline.children).forEach((dot, i) => {
+      if (!this._timestamps[i]) return;
+      const unavailable = states[i] === FRAME_FAILED;
+      const pending = states[i] === FRAME_PENDING;
+      dot.className = 'frame-dot' + (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '') +
+        (unavailable ? ' unavailable' : pending ? ' pending' : '');
       dot.setAttribute('aria-pressed', String(i === this._currentFrame));
+      // aria-disabled rather than `disabled` keeps a focused dot focused while
+      // its frame loads, so keyboard users do not lose their place.
+      dot.setAttribute('aria-disabled', String(unavailable || pending));
+      const time = formatLayerTimestamp(layerConfig, this._timestamps[i]);
+      dot.setAttribute('aria-label', unavailable ? `${time} unavailable` : pending ? `${time} loading` : `Show ${time}`);
     });
   }
 
@@ -2392,14 +2727,18 @@ class BomRadarCard extends HTMLElement {
 
     const layerConfig = getBomLayerConfig(this._getDisplayedRadarLayerKey()) || BOM_LAYERS.reflectivity;
     label.textContent = formatLayerTimestamp(layerConfig, this._timestamps[this._currentFrame]);
+    // Keep a visible data age current while it is shown.
+    if (this.shadowRoot.querySelector('.radar-status')) this._syncRadarStatus();
   }
 
   _startAnimation() {
     if (!this._playing || !this._timestamps.length || !this._radarLayers.length) return;
 
     this._stopAnimation();
+    // Frames that are still loading are skipped; failed frames never play.
+    // A one-shot pass ends on the last frame it can still show.
     const finishOnce = () => {
-      if (!this._playOnce || this._currentFrame < this._timestamps.length - 1) return false;
+      if (!this._playOnce || hasPlayableFrameAfter(this._getFrameStates(), this._currentFrame)) return false;
       this._playing = false;
       this._playOnce = false;
       this._animationTimer = null;
@@ -2408,15 +2747,15 @@ class BomRadarCard extends HTMLElement {
     };
     if (finishOnce()) return;
     const advance = () => {
-      let nextFrame = this._currentFrame + 1;
-      let delay = this._config.frame_delay;
-
-      if (nextFrame >= this._timestamps.length) {
-        nextFrame = 0;
+      const states = this._getFrameStates();
+      const nextFrame = findNextPlayableFrame(states, this._currentFrame, { wrap: !this._playOnce });
+      if (nextFrame < 0) {
+        if (finishOnce()) return;
+        this._animationTimer = setTimeout(advance, this._config.frame_delay);
+        return;
       }
-      if (nextFrame === this._timestamps.length - 1) {
-        delay = this._config.restart_delay;
-      }
+      const delay = nextFrame === states.lastIndexOf(FRAME_READY)
+        ? this._config.restart_delay : this._config.frame_delay;
 
       this._showFrame(nextFrame);
       if (finishOnce()) return;
@@ -2438,6 +2777,8 @@ class BomRadarCard extends HTMLElement {
     this._autoHideControls?.destroy();
     this._autoHideControls = null;
     this._radarLoadToken += 1;
+    this._radarRebuildToken += 1;
+    this._cancelPendingRadarFrames();
     this._stopAnimation();
     this._closeLayerSwitcher();
     this._layerSwitcher?.panel.remove();
@@ -2490,6 +2831,10 @@ class BomRadarCard extends HTMLElement {
     this._committedRadarLayerKey = null;
     this._timestamps = [];
     this._currentFrame = 0;
+    this._radarLoadAttempted = false;
+    this._radarUpdateFailed = false;
+    this._radarCommittedAt = null;
+    this._controlsReady = false;
   }
 
   disconnectedCallback() {
