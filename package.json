@@ -15,6 +15,7 @@
     "check:release": "node scripts/check-release.mjs",
     "check:upstream": "node scripts/check-bom-upstream.mjs",
     "check:legends": "node scripts/check-bom-legends.mjs",
+    "package:companion": "mkdir -p release && git archive --format=zip --prefix=bom_radar_station/ -o release/bom_radar_station.zip HEAD:companion/custom_components/bom_radar_station",
     "preview:legends": "node scripts/preview-legends.mjs",
     "dev": "rollup -c -w",
     "test": "node --test test/*.test.mjs"

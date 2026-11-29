@@ -1,4 +1,5 @@
 node_modules/
+release/
 .DS_Store
 
 # Local agent/workspace files
