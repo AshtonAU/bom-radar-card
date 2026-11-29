@@ -107,6 +107,9 @@ class FakeFtp:
     def __exit__(self, *exc: object) -> None:
         return None
 
+    def close(self) -> None:
+        self.closed = True
+
     def login(self) -> None:
         self.logged_in = True
 
@@ -385,12 +388,15 @@ class SchedulingTests(unittest.TestCase):
 
 class FetchAndCacheTests(unittest.TestCase):
     def test_first_update_downloads_newest_frames_static_layers_and_coordinates(self) -> None:
-        stamps = [f"2026112104{minute:02d}" for minute in range(4, 60, 5)] + ["202611210504", "202611210509"]
+        # 28 five-minute frames, more than the two hours the cache keeps.
+        newest = datetime(2026, 11, 21, 5, 9, tzinfo=UTC)
+        stamps = [station.frame_id(newest - timedelta(minutes=5 * back)) for back in range(27, -1, -1)]
         ftp = FakeFtp(bom_files(stamps))
         result = station.fetch_update(PRODUCT, set(), True, connect=ftp)
         self.assertTrue(ftp.logged_in)
         self.assertEqual(len(result.available), station.MAX_FRAMES)
-        self.assertEqual(result.available[-1], "202611210509")
+        self.assertEqual(station.MAX_FRAMES, 24, "two hours of five-minute frames")
+        self.assertEqual((result.available[0], result.available[-1]), ("202611210314", "202611210509"))
         self.assertEqual(sorted(result.frames), result.available)
         self.assertEqual(sorted(result.layers), sorted(station.STATIC_LAYERS))
         self.assertEqual(result.coordinates["center"]["latitude"], -32.7317)
@@ -480,6 +486,28 @@ class FetchAndCacheTests(unittest.TestCase):
         self.assertEqual(list(results["IDR713"].frames), ["202611210535"])
         self.assertRegex(results["IDR713"].static_error, "550 IDR713.background.png")
 
+    def test_a_session_failure_part_way_keeps_the_products_already_fetched(self) -> None:
+        files = bom_files(["202611210534"])
+        failing = f"{station.RADAR_DIR}/IDR713.T.202611210535.png"
+        files[failing] = png()
+        files[f"{station.RADAR_DIR}/IDR042.T.202611210534.png"] = png()
+        ftp = FakeFtp(files, fail_on=failing)
+        requests = [
+            station.FetchRequest(PRODUCT, frozenset(), False),
+            station.FetchRequest(CATALOGUE["IDR713"], frozenset(), False),
+            station.FetchRequest(CATALOGUE["IDR042"], frozenset(), False),
+        ]
+        results = station.fetch_updates(requests, connect=ftp)
+        self.assertEqual(list(results["IDR043"].frames), ["202611210534"], "the first product's frame is kept")
+        for product_id in ("IDR713", "IDR042"):
+            self.assertIsInstance(results[product_id], ftplib.error_temp, product_id)
+        self.assertNotIn(f"{station.RADAR_DIR}/IDR042.T.202611210534.png", ftp.retrieved,
+                         "nothing more is requested on the failed session")
+        self.assertTrue(ftp.closed, "the unusable connection is dropped without a QUIT")
+        # A failure before any product completed still fails the whole session.
+        with self.assertRaises(ftplib.error_temp):
+            station.fetch_updates(requests[1:], connect=FakeFtp(files, fail_on=failing))
+
     def test_static_layers_with_mislabelled_coordinates_are_rejected(self) -> None:
         files = bom_files(["202611210534"])
         files[f"{station.COORDINATES_DIR}/IDR043.map"] = COORDINATES.replace("(128 km)", "(256 km)").encode()
@@ -559,6 +587,20 @@ class FetchAndCacheTests(unittest.TestCase):
         result = station.fetch_update(PRODUCT, set(), False, connect=FakeFtp(bom_files(stamps)))
         self.assertEqual(result.available, stamps[:2])
 
+    def test_a_stray_frame_file_from_long_ago_is_not_part_of_the_loop(self) -> None:
+        # BOM's directory holds the odd frame that is years old next to the
+        # current ones (seen for IDR703 and IDR073).
+        stamps = ["202109140350", "202611210204", "202611210524", "202611210529", "202611210534"]
+        ftp = FakeFtp(bom_files(stamps))
+        result = station.fetch_update(PRODUCT, set(), False, connect=ftp)
+        self.assertEqual(result.available, ["202611210524", "202611210529", "202611210534"],
+                         "only frames within three hours of the newest are listed")
+        self.assertNotIn(f"{station.RADAR_DIR}/IDR043.T.202109140350.png", ftp.retrieved)
+        # A cached copy of such a frame is dropped by the next listing.
+        cache = station.StationCache(PRODUCT, frames={"202109140350": b"old", "202611210529": b"kept"})
+        cache.apply(result, datetime(2026, 11, 21, 5, 36, tzinfo=UTC))
+        self.assertEqual(sorted(cache.frames), ["202611210524", "202611210529", "202611210534"])
+
     def test_empty_listing_is_not_an_error(self) -> None:
         files = {key: value for key, value in bom_files(["202611210534"]).items() if "IDR043.T." not in key}
         self.assertEqual(station.fetch_update(PRODUCT, set(), False, connect=FakeFtp(files)).available, [])
@@ -570,8 +612,9 @@ class FetchAndCacheTests(unittest.TestCase):
         failed = station.StationCache(PRODUCT)
         failed.record_failure("EOFError: connection closed")
         self.assertEqual(failed.manifest(now)["status"], "unavailable")
-        stamps = [f"20261121{hour:02d}{minute:02d}" for hour in (4, 5) for minute in range(4, 60, 5)]
+        stamps = [f"20261121{hour:02d}{minute:02d}" for hour in (2, 3, 4, 5) for minute in range(4, 60, 5)]
         stamps = [stamp for stamp in stamps if stamp <= "202611210534"]
+        self.assertGreater(len(stamps), station.MAX_FRAMES)
         result = station.FetchResult(available=stamps[-station.MAX_FRAMES:],
                                      frames={stamp: png() for stamp in stamps},
                                      layers={layer: png() for layer in station.STATIC_LAYERS},
@@ -591,6 +634,10 @@ class FetchAndCacheTests(unittest.TestCase):
         cache.apply(station.FetchResult(available=["202611210534"]), now)
         self.assertEqual(list(cache.frames), ["202611210534"])
         self.assertEqual(len(cache.layers), len(station.STATIC_LAYERS))
+        # A listing with no frames at all keeps the cached ones on screen.
+        cache.apply(station.FetchResult(available=[]), now)
+        self.assertEqual(list(cache.frames), ["202611210534"])
+        self.assertEqual(cache.manifest(now)["status"], "ok")
 
         cache.record_failure("EOFError: connection closed")
         later = now + timedelta(minutes=16)

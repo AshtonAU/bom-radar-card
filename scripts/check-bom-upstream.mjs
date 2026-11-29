@@ -1,7 +1,12 @@
 import { BOM_LAYERS, BOM_TILE_MATRIX_SETS } from '../src/bom-layers.js';
 import { RADAR_COVERAGE_TILE_URL } from '../src/radar-coverage.js';
 import { createTimestampAvailabilityResolver } from '../src/timestamp-availability.js';
-import { generateFallbackTimestamps } from '../src/timestamps.js';
+import {
+  FORECAST_STEP_HOURS,
+  generateFallbackTimestamps,
+  getForecastFrameStride,
+  supportsForecastStep,
+} from '../src/timestamps.js';
 
 const CAPABILITIES_URL =
   'https://api.bom.gov.au/apikey/v1/mapping/timeseries/wmts/1.0.0/WMTSCapabilities.xml';
@@ -45,7 +50,11 @@ async function fetchWithRetry(url, options = {}) {
     } catch (error) {
       lastError = error;
       if (attempt === REQUEST_ATTEMPTS) {
-        throw error;
+        // A bare AbortError says nothing about which request stalled.
+        throw new Error(
+          `Request failed after ${REQUEST_ATTEMPTS} attempts (${error?.name || 'error'}): ${url}`,
+          { cause: error },
+        );
       }
     }
 
@@ -302,6 +311,27 @@ for (const [layerKey, config] of configuredLayers) {
     invalidLayers.push(
       `${layerKey}: generated window cannot be corrected to ${generatedTimes.length} current published timestamps`,
     );
+  }
+
+  // Every forecast spacing the editor offers must land on published frames,
+  // so a spread-out loop never ends in frames BOM does not serve.
+  if (supportsForecastStep(config)) {
+    for (const hours of FORECAST_STEP_HOURS) {
+      const stride = getForecastFrameStride(config, hours);
+      if (stride === 1) continue;
+      const spacedTimes = await resolver.resolve({
+        cacheKey: `${config.id}\u0000${config.tileMatrixSet}`,
+        timestamps: generateFallbackTimestamps(config, 9, capabilitiesDate, stride),
+        stepMinutes: config.fallbackStepMinutes || 5,
+      });
+      const unpublished = spacedTimes.filter((timestamp) => !publishedTimeSet.has(timestamp));
+      if (unpublished.length > 0) {
+        invalidLayers.push(
+          `${layerKey}: ${hours}-hour forecast spacing reaches unpublished frames (${unpublished.join(', ')}); ` +
+            `advertised horizon ends ${publishedTimes.at(-1)}`,
+        );
+      }
+    }
   }
 }
 if (invalidLayers.length > 0) {

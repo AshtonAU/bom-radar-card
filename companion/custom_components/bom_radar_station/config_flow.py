@@ -28,6 +28,9 @@ class BomRadarStationConfigFlow(ConfigFlow, domain=DOMAIN):
             except SESSION_ERRORS + PRODUCT_ERRORS as err:
                 LOGGER.warning("BOM FTP check failed: %s", err)
                 errors["base"] = "cannot_connect"
+            except Exception:  # noqa: BLE001 - shown in the form instead of a raw flow error
+                LOGGER.exception("Unexpected error checking BOM's FTP service")
+                errors["base"] = "unknown"
             else:
                 if not publishing:
                     errors["base"] = "no_frames"

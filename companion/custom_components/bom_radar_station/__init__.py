@@ -43,7 +43,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
     products, surveyed = await hass.async_add_executor_job(_load)
     hub = StationHub(products, hass.async_add_executor_job, surveyed=surveyed, logger=LOGGER)
-    hub.start(lambda coro: entry.async_create_background_task(hass, coro, f"{DOMAIN} scheduler"))
+    # Background tasks are cancelled with the entry and when Home Assistant
+    # stops, so no fetch outlives either.
+    hub.start(lambda coro: entry.async_create_background_task(hass, coro, f"{DOMAIN} task"))
     entry.runtime_data = hub
     hass.data[DOMAIN] = hub
     return True
@@ -52,9 +54,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Stop polling and release cached images; endpoints then answer 404."""
     hub: StationHub = entry.runtime_data
-    await hub.stop()
+    # Unpublish the hub first so no request can reach it while it stops.
     if hass.data.get(DOMAIN) is hub:
         hass.data.pop(DOMAIN)
+    await hub.stop()
     return True
 
 

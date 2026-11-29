@@ -10,14 +10,14 @@ Native Australian Bureau of Meteorology radar and weather layers for Home Assist
 [![CI](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml/badge.svg)](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Current release: v1.15.0**
+**Current release: v1.16.0**
 
 </div>
 
 BOM Radar Card is a modern replacement for older Home Assistant radar cards that depended on the discontinued `api.weather.bom.gov.au` stack. It uses BOM's current public WMTS and MapServer services, with an interactive Leaflet map, animation, forecast layers, optional lightning, and a visual editor.
 
 > [!NOTE]
-> **v1.15.0 adds town/city labels and startup playback options.** Enable **Map → Boundaries and landmarks → Town and city names**, or choose **Playback → When the card opens** to play once or start paused. Existing cards keep continuous playback and labels off. See the [changelog](CHANGELOG.md) for details.
+> **v1.16.0 keeps radar steady through refreshes and adds a radar picker, longer forecast playback and 12-hour time.** Choose **Map → Centre on a radar**, or **Playback → Forecast frames** to play up to five days of 3-hourly forecasts. Existing cards keep their current behaviour. See the [changelog](CHANGELOG.md) for details.
 
 ## At a glance
 
@@ -137,7 +137,8 @@ not need conversion.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `frame_count` | number | `9` | Maximum animation frames, clamped to 1–9. Some daily products provide fewer. |
+| `frame_count` | number | `9` | Maximum animation frames, clamped to 1–9. Some daily products provide fewer. Station radar cards default to `18` (about 90 minutes) and accept up to `24` (about two hours). |
+| `forecast_step_hours` | number | `3` | Hours between frames on 3-hourly forecast layers: `3`, `6`, `12` or `24`. With nine frames that plays the next day, 2 days, 4 days or 5 days of the forecast; the editor shows what your settings play. Set under **Playback → Forecast frames**. Wave and UV forecasts cover fewer days, so their longer spacings show fewer frames. Radar and daily layers always show every frame. |
 | `startup_playback` | string | `loop` | Playback on a fresh card load: `loop`, `once`, or `paused`. Set under **Playback → When the card opens**. `once` plays from the first frame to the final frame and pauses; `paused` starts on the latest radar observation (the first frame for forecast layers). Pressing Play starts continuous playback in either mode. |
 | `frame_delay` | number | `500` | Delay between frames in milliseconds; minimum 100 ms. |
 | `restart_delay` | number | `1500` | Pause on the final frame in milliseconds; minimum 500 ms. |
@@ -187,6 +188,8 @@ See the integration's [configuration guidance](https://github.com/mrk-its/homeas
 
 ### Compatibility
 
+Frame times use 24-hour time in the browser's time zone. They follow your Home Assistant profile where it says otherwise: **Time zone → Use server time zone** shows the server's zone (useful on a wall tablet whose own clock zone is wrong), and **Time format → 12 hours** shows am/pm.
+
 Unknown YAML keys are ignored so migrated dashboards continue loading. Use `radar_opacity` for the BOM overlay; keys from other radar cards such as `overlay_transparency` and `show_scale` are not supported.
 
 ## Common recipes
@@ -223,7 +226,7 @@ The site list is bundled from BOM's [public radar-site layer](https://api.bom.go
 are not in that layer (Melbourne Broadmeadows, Darwin Airport, Perth Airport,
 Hobart Airport and Norfolk Island). These options add no runtime API calls.
 
-**Station radar imagery**
+**Station radar imagery (experimental)**
 
 ```yaml
 type: custom:bom-radar-card
@@ -231,12 +234,21 @@ station_product: IDR043 # Newcastle 128 km
 map_height: 560
 ```
 
-Choose **Map → Radar view → Station radar**, search for a station, and pick a
-range. The card shows that radar's own BOM product: the square 512 × 512 image
+This is an experimental, opt-in view; cards that do not use it are unaffected.
+Once the BOM Radar Station integration is set up, the editor shows a **Radar
+view** choice under **Map**: choose **Station radar**, search for a station, and
+pick a range. Without the integration the choice is not shown, and
+`station_product` can still be set in YAML. The card shows that radar's own BOM product: the square 512 × 512 image
 at its native aspect ratio, with BOM's range rings and place names, and playback
 by the frames' issued times. The same view appears every time; the card's zoom,
 pan and layer controls are hidden while it is shown. Each card chooses its own
 station and range.
+
+Station radar plays a longer loop than the national map. BOM keeps between 90
+minutes and about two hours of five-minute station frames, against 45 minutes
+for the national products, so a station card plays 18 frames by default and up
+to 24 with `frame_count: 24`. If it falls back to the national map it plays
+that map's nine frames.
 
 Product IDs are `IDR`, the two- or three-digit radar number, then the range:
 `1` = 512 km, `2` = 256 km, `3` = 128 km, `4` = 64 km (for example `IDR712`
@@ -632,7 +644,10 @@ The card renders BOM's 256×256 PNG time-series tiles over the selected basemap:
 4. Refresh the timestamps and layers every five minutes. Replacement frames
    load hidden behind the visible ones; the imagery, product label and time
    change together only once the replacement frame for the current view has
-   fully loaded.
+   fully loaded. While the page is hidden (a background tab, the app in the
+   background, a screen that is off) playback stops and nothing is downloaded;
+   when it is shown again the card resumes, and refreshes at once if it missed
+   a refresh.
 5. Treat a frame as usable only when every weather tile in view has loaded.
    A dry tile is a valid transparent image; a tile that fails after one retry
    makes its frame unavailable. Tiles Leaflet keeps just outside the view do
@@ -691,7 +706,9 @@ Both clear automatically after the next successful five-minute refresh.
 
 ### The timeline shows fewer frames than requested
 
-`frame_count` is capped at nine. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter.
+`frame_count` is capped at nine. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter. Wave and UV forecasts spaced 12 or 24 hours apart also show fewer frames, because BOM forecasts them only three to four days ahead.
+
+BOM's national radar layers hold 45 minutes of observations (nine five-minute frames), so the national radar loop cannot be made longer. Station radar plays up to two hours.
 
 ### The map is blank outside Australia
 

@@ -1,12 +1,13 @@
 # BOM Radar Station integration
 
-An optional Home Assistant integration that lets [BOM Radar Card](../README.md)
+An optional, experimental Home Assistant integration that lets [BOM Radar Card](../README.md)
 show a BOM radar's own fixed rain product: the square 512 × 512 image BOM
 publishes for each radar at 512, 256, 128 and, for most radars, 64 km range.
 
 Set it up once per Home Assistant server. Each dashboard card then chooses its
-own station and range under **Map → Radar view → Station radar**. The card's
-default national mosaic does not need this integration.
+own station and range under **Map → Radar view → Station radar**; that choice
+appears in the card editor once this integration is set up. The card's default
+national mosaic does not need this integration.
 
 ## Why a companion integration
 
@@ -31,24 +32,87 @@ Assistant's own authenticated API, so they work wherever your dashboard does.
   checked after 1, 2, 4, 8 and then every 10 minutes, and returns to the
   five-minute cadence as soon as a fresh frame arrives. Dashboards asking for
   the manifest never trigger extra FTP sessions.
-- **Bounded memory.** At most 10 frames (a few KB each) and four
+- **Bounded memory.** At most 24 frames, two hours (a few KB each), and four
   overlays per active product. Nothing is written to `/config/www`, and
   nothing is served without Home Assistant authentication.
 
 ## Install
 
-1. Copy `custom_components/bom_radar_station` into your Home Assistant
-   `config/custom_components/` directory.
-2. Restart Home Assistant.
-3. Go to **Settings → Devices & services → Add integration** and choose
-   **BOM Radar Station**. The setup checks that Home Assistant can reach
-   `ftp.bom.gov.au` and that BOM is publishing station frames.
-4. In the card editor choose **Map → Radar view → Station radar**, search for a
-   station and pick a range. In YAML, set for example `station_product: IDR713`
-   (Sydney 128 km).
+Setup takes about five minutes and is done once per Home Assistant server.
+You need to be an administrator. Home Assistant also needs to be able to reach
+`ftp.bom.gov.au` (outbound FTP); most home networks allow this.
 
-Home Assistant needs outbound FTP access (TCP 21 plus passive data ports) to
-`ftp.bom.gov.au`.
+### 1. Copy the integration into Home Assistant
+
+Each [release](https://github.com/AshtonAU/bom-radar-card/releases/latest)
+includes `bom_radar_station.zip`. Its `bom_radar_station` folder goes inside
+`custom_components` in your Home Assistant configuration folder (the folder
+that holds `configuration.yaml`):
+
+```text
+config/
+├── configuration.yaml
+└── custom_components/
+    └── bom_radar_station/
+        ├── __init__.py
+        ├── manifest.json
+        └── ...
+```
+
+Pick whichever way of reaching that folder you already use.
+
+**Terminal** (the Terminal & SSH add-on on Home Assistant OS, or a shell on
+the machine running Home Assistant). Paste this as one line:
+
+```sh
+cd /config && mkdir -p custom_components && wget -O /tmp/bom_radar_station.zip https://github.com/AshtonAU/bom-radar-card/releases/latest/download/bom_radar_station.zip && unzip -o /tmp/bom_radar_station.zip -d custom_components && rm /tmp/bom_radar_station.zip
+```
+
+If your configuration folder is not `/config` (for example a Docker volume),
+use that path instead.
+
+**File share or editor** (the Samba share or Studio Code Server add-on).
+Download and unzip `bom_radar_station.zip` on your computer, then copy the
+`bom_radar_station` folder into `custom_components`. Create
+`custom_components` first if it does not exist.
+
+### 2. Restart Home Assistant
+
+Go to **Settings**, open the three-dot menu at the top right and choose
+**Restart Home Assistant**. Home Assistant only loads new integrations when it
+starts.
+
+### 3. Add the integration
+
+Go to **Settings → Devices & services → Add integration**, search for
+**BOM Radar Station** and choose **Submit**, or use this link:
+
+[![Add the BOM Radar Station integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=bom_radar_station)
+
+Setup checks that Home Assistant can reach BOM. If it says it cannot connect,
+your network is blocking outbound FTP to `ftp.bom.gov.au` (port 21 plus passive
+data ports).
+
+### 4. Choose a station on your card
+
+Refresh the dashboard page, then edit the card. Under **Map**, a **Radar view**
+choice now appears: choose **Station radar**, search for a station and pick a
+range. In YAML, set for example:
+
+```yaml
+type: custom:bom-radar-card
+station_product: IDR043 # Newcastle 128 km
+```
+
+The badge at the top left reads, for example, **Newcastle 128 km · station
+radar** once station imagery is showing.
+
+### Updating and removing
+
+To update, repeat step 1 with the newer release and restart. To remove it,
+delete the integration under **Settings → Devices & services**, delete the
+`custom_components/bom_radar_station` folder and restart. Cards set to a
+station then show the national map and say so.
 
 ### Upgrading from 0.1
 
@@ -72,6 +136,14 @@ Gambier and Karratha (all ranges), and the 64 km products for Halls Creek,
 Katherine and Bairnsdale. Cards can still
 select them; they show the labelled national mosaic until BOM publishes them.
 Regenerate the catalogue with `scripts/station_catalogue.py`.
+
+## Troubleshooting
+
+**Settings → Devices & services → BOM Radar Station → ⋮ → Download
+diagnostics** saves what the integration is fetching: each product in use, how
+many frames it holds and how old they are, its last error, and whether
+connections to BOM are being held back after a failure. It contains no
+credentials or personal data; attach it to a bug report.
 
 ## Endpoints
 

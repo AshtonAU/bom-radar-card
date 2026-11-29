@@ -8,7 +8,8 @@
     },
     "error": {
       "cannot_connect": "Could not reach BOM's FTP service. Check that Home Assistant can make outbound FTP connections (port 21 and passive data ports), then try again.",
-      "no_frames": "BOM's FTP service is reachable but lists no current station frames. Try again later."
+      "no_frames": "BOM's FTP service is reachable but lists no current station frames. Try again later.",
+      "unknown": "Something unexpected went wrong while checking BOM's FTP service. The Home Assistant log has the details."
     },
     "abort": {
       "already_configured": "BOM radar station imagery is already set up. Each card chooses its own station and range.",

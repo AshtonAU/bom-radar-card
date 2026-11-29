@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.16.0 - 2026-11-29
 
 ### Added
 
@@ -11,8 +11,12 @@
   the home marker stays at home, and neither option adds network requests.
   Retired Dampier is no longer listed; a saved retired or unknown site opens at
   the custom centre or home location with an explanation in the editor.
-- Add optional station radar imagery (`station_product`, **Map → Radar view →
-  Station radar**): any radar's own BOM rain product at 512, 256, 128 or 64 km
+- Add experimental, optional station radar imagery (`station_product`, **Map →
+  Radar view → Station radar**; the editor offers the choice once the
+  integration below is set up, so other cards and editors are unchanged).
+  Station cards play a longer loop than the national map: 18 frames (about 90
+  minutes) by default and up to 24 (about two hours), from the 90 minutes to
+  two hours of frames BOM keeps. In detail: any radar's own BOM rain product at 512, 256, 128 or 64 km
   where BOM offers it (253 products across 68 radars), at its native square
   aspect ratio with BOM's range rings and place names and playback by issued
   times. New selections default to 128 km, and a range picker lists only that
@@ -38,8 +42,39 @@
   to the normal cadence when fresh imagery returns. The editor no longer
   reports every station as not publishing when BOM's feed could not be listed.
 
+- Add **Playback → Forecast frames** (`forecast_step_hours: 3 | 6 | 12 | 24`) to
+  space the frames of 3-hourly forecast layers further apart. BOM publishes
+  about a week of these forecasts but nine consecutive frames only reach the
+  next day; 12-hour spacing plays the next four days and daily spacing the next
+  five. Wave and UV forecasts cover fewer days and show fewer frames at the
+  longer spacings. Radar and daily layers are unchanged.
+- Frame times follow the Home Assistant profile: **Use server time zone** shows
+  the server's zone, and a 12-hour time format shows am/pm. Without those
+  settings times stay 24-hour in the browser's zone, as before.
+
 ### Fixed
 
+- Stop playback and skip refreshes while the page is hidden, and refresh at once
+  when it is shown again after missing a refresh, so a reopened dashboard does
+  not sit on old radar until the next five-minute tick.
+- Keep the map, loaded frames and a layer chosen from the picker when the same
+  configuration is applied again, as some templating and layout cards do on
+  every state change. Previously each one rebuilt the card.
+- A card that cannot start no longer rebuilds itself on every Home Assistant
+  state update. The first failure is retried by the next update, later ones
+  after 5, 10, 20 … 60 seconds.
+- Reduce the work done on every animation frame, and in Safari and iOS browsers
+  draw the controls on their own layer so playback does not repaint them. This
+  targets the flickering controls reported on busy Safari dashboards (#30); it
+  could not be reproduced locally, so it is unconfirmed until tested there.
+- BOM Radar Station integration: keep two hours of frames instead of ten
+  frames, ignore the stray years-old frame files BOM's feed holds for some
+  radars, and add downloadable diagnostics.
+- BOM Radar Station integration: an empty frame listing no longer discards the
+  cached frames; a session that fails part-way keeps what it had fetched; a
+  product whose fetch is running is never evicted; requests during unload are
+  refused cleanly; failing overlays are logged once instead of every ten
+  minutes; and an unexpected error during setup shows a message in the form.
 - Keep the last complete radar frame on screen through refreshes. Replacement
   frames load behind the visible ones and the imagery, product label and time
   label change together once the new frame has fully loaded for the current

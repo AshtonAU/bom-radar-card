@@ -44,7 +44,11 @@ class StationCatalogueView(HomeAssistantView):
         hub = _hub(self.hass)
         if hub is None:
             return _error(self, HTTPStatus.NOT_FOUND, "not_configured", "BOM Radar Station is not set up")
-        return self.json(await hub.catalogue(), headers=NO_STORE)
+        try:
+            catalogue = await hub.catalogue()
+        except HubBusy as err:
+            return _error(self, HTTPStatus.SERVICE_UNAVAILABLE, "busy", str(err))
+        return self.json(catalogue, headers=NO_STORE)
 
 
 class StationManifestView(HomeAssistantView):

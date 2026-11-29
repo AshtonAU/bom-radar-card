@@ -3835,7 +3835,7 @@ test('editor preserves custom centre when switching away from a selected radar',
   assert.equal(config.center_longitude, 150.5);
   editor.setConfig(config);
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, '');
-  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national'), null, 'no view choice without the integration');
   assert.equal(editor.shadowRoot.getElementById('center_latitude').value, '-31.5');
   assert.equal(editor.shadowRoot.getElementById('center_longitude').value, '150.5');
 });
@@ -4936,16 +4936,58 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   assert.equal(emitted.at(-1).radar_station, '4', 'the national map stays centred on the station');
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
   assert.match(editor.shadowRoot.innerHTML, /id="show_range_rings"/);
+  // Without the integration a national card offers no station view.
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /Station radar/);
 
+  // Once the integration is set up the choice appears and works.
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR043', 'back to the centred radar at 128 km');
   assert.equal(Object.hasOwn(emitted.at(-1), 'radar_station'), false);
 });
 
+test('editor offers station radar only with the integration set up or on a card that already uses it', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  const emitted = [];
+  editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
+  editor.hass = issueHass();
+  editor.setConfig(issueConfig());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /Radar view<|Station radar|Experimental/);
+
+  // Picking a radar to centre on still works with the choice hidden.
+  editor._chooseRadarStation('71');
+  assert.equal(emitted.at(-1).radar_station, '71');
+  assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
+  // Unrelated edits never turn a national card into a station card.
+  const zoom = editor.shadowRoot.getElementById('show_zoom');
+  zoom.dispatchEvent({ type: 'change', target: zoom });
+  assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
+  assert.equal(emitted.at(-1).radar_station, '71');
+
+  // A card that already uses station radar keeps its settings and shows the choice.
+  editor.setConfig(issueConfig({ station_product: 'IDR713' }));
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, true);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">Experimental\. Shows BOM/);
+  const zoomAgain = editor.shadowRoot.getElementById('show_zoom');
+  zoomAgain.dispatchEvent({ type: 'change', target: zoomAgain });
+  assert.equal(emitted.at(-1).station_product, 'IDR713');
+
+  // Setting up the integration reveals the choice on a national card.
+  editor.setConfig(issueConfig());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, false);
+});
+
 test('editor picks a station and range: 128 km by default, keeping an explicit range where offered', () => {
   const harness = createHarness();
   const editor = new harness.Editor();
-  editor.hass = issueHass();
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
   const emitted = [];
   editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
   editor.setConfig(issueConfig());
@@ -5501,4 +5543,353 @@ test('a zoom rebuild keeps the frame playback or a selection reached while it lo
   assert.equal(card._currentFrame, 2, 'the selected frame survives the rebuild');
   assert.equal(card._radarLayers[2].opacity, 0.7);
   setConnected(card, false);
+});
+
+test('setting an unchanged config again keeps the map, playback and a layer chosen from the picker', async () => {
+  const harness = createHarness();
+  const pickerConfig = () => issueConfig({ show_layer_switcher: true, show_layer_label: true });
+  const card = await initializeCard(harness, pickerConfig());
+  const map = card._map;
+  await card._setLayer('rain_rate');
+  assertShowsProduct(card, 'rain_rate');
+  const frames = [...card._radarLayers];
+  const requests = harness.tileRequests.length;
+
+  // Templating and layout cards re-send the same config on state changes.
+  card.setConfig(pickerConfig());
+  card.setConfig({ ...pickerConfig() });
+  await drainMicrotasks();
+
+  assert.equal(harness.leafletState.maps.length, 1, 'the map is not rebuilt');
+  assert.equal(card._map, map);
+  assert.equal(map.removed, false);
+  assert.ok(card._radarLayers.length === frames.length && card._radarLayers.every((layer, index) => layer === frames[index]),
+    'the committed frames stay on screen');
+  assert.equal(harness.tileRequests.length, requests, 'no weather tile is requested again');
+  assertShowsProduct(card, 'rain_rate');
+
+  // A real change still restarts the card with the new settings.
+  card.setConfig({ ...pickerConfig(), map_height: 500 });
+  await flushUntil(() => harness.leafletState.maps.length === 2 && timeline(card)?.children.length === 9);
+  assert.equal(map.removed, true);
+  assert.equal(card.shadowRoot.getElementById('map').style.height, '500px');
+  setConnected(card, false);
+});
+
+test('a card that keeps failing to start retries on a growing delay, not on every state update', async () => {
+  const harness = createHarness({ tileLayerThrows: true });
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  setConnected(card, true);
+  const failed = () => harness.consoleMessages.error.length;
+
+  card.hass = issueHass();
+  await flushUntil(() => failed() === 1, 'the first start fails');
+  // The first failure is retried by the next Home Assistant update.
+  card.hass = issueHass();
+  await flushUntil(() => failed() === 2, 'the next update retries once');
+  assert.equal(harness.leafletState.maps.length, 2);
+
+  // Further state updates no longer rebuild the card.
+  for (let update = 0; update < 25; update += 1) card.hass = issueHass();
+  await drainMicrotasks();
+  assert.equal(harness.leafletState.maps.length, 2, 'state updates do not restart a failing card');
+  assert.equal(failed(), 2);
+  assert.deepEqual(harness.scheduler.activeTimeoutDelays().filter((delay) => delay >= 5000), [5000]);
+
+  harness.scheduler.runNextTimeout(5000);
+  await flushUntil(() => failed() === 3, 'the scheduled retry runs');
+  assert.deepEqual(harness.scheduler.activeTimeoutDelays().filter((delay) => delay >= 5000), [10000],
+    'each further failure waits longer');
+
+  // Once the cause clears, the scheduled retry starts the card normally.
+  harness.leafletState.tileLayerThrows = false;
+  harness.scheduler.runNextTimeout(10000);
+  await flushUntil(() => timeline(card)?.children.length === 9);
+  assert.equal(card.shadowRoot.getElementById('loading').classList.contains('hidden'), true);
+  assert.equal(failed(), 3);
+  setConnected(card, false);
+});
+
+test('a pending start retry is dropped when the card is removed or reconfigured', async () => {
+  const harness = createHarness({ tileLayerThrows: true });
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  setConnected(card, true);
+  card.hass = issueHass();
+  await flushUntil(() => harness.consoleMessages.error.length === 1);
+  card.hass = issueHass();
+  await flushUntil(() => harness.consoleMessages.error.length === 2);
+  assert.ok(harness.scheduler.activeTimeoutDelays().includes(5000));
+
+  // A changed config is a fresh start: it is tried at once.
+  harness.leafletState.tileLayerThrows = false;
+  card.setConfig(issueConfig({ map_height: 320 }));
+  await flushUntil(() => timeline(card)?.children.length === 9);
+  assert.ok(!harness.scheduler.activeTimeoutDelays().includes(5000), 'the old retry is cancelled');
+
+  setConnected(card, false);
+  assert.ok(!harness.scheduler.activeTimeoutDelays().some((delay) => delay >= 5000));
+});
+
+function setPageVisibility(harness, state) {
+  harness.document.visibilityState = state;
+  harness.document.dispatchEvent({ type: 'visibilitychange' });
+}
+
+test('a hidden page stops playback and skips refreshes, then catches up when shown again', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig());
+  const playbackTimers = () => harness.scheduler.activeTimeoutDelays().filter((delay) => delay === 500 || delay === 1500);
+  assert.equal(playbackTimers().length, 1);
+
+  setPageVisibility(harness, 'hidden');
+  assert.equal(playbackTimers().length, 0, 'no frame timer runs while hidden');
+  assert.equal(card._playing, true, 'the play state itself is kept');
+
+  const requests = harness.tileRequests.length;
+  await runFiveMinuteRefresh(harness);
+  await drainMicrotasks();
+  assert.equal(harness.tileRequests.length, requests, 'a hidden page downloads nothing');
+  assert.equal(playbackTimers().length, 0, 'nothing restarts playback while hidden');
+
+  // Shown again within five minutes of the last refresh: playback resumes,
+  // and the imagery on screen is still current.
+  setPageVisibility(harness, 'visible');
+  assert.equal(playbackTimers().length, 1);
+  await drainMicrotasks();
+  assert.equal(harness.tileRequests.length, requests);
+
+  // Shown again after a refresh was missed: the card updates straight away.
+  setPageVisibility(harness, 'hidden');
+  setClockOffset(harness, 20 * 60_000);
+  const before = [...card._radarLayers];
+  setPageVisibility(harness, 'visible');
+  await flushUntil(() => card._radarLayers[0] !== before[0], 'the missed refresh runs on return');
+  assert.ok(harness.tileRequests.length > requests);
+  assert.equal(radarStatus(card), null);
+  assert.equal(playbackTimers().length, 1);
+
+  setConnected(card, false);
+  assert.equal((harness.document.eventListeners.visibilitychange || []).length, 0, 'the page listener is removed');
+});
+
+test('a paused card stays paused when the page is shown again', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({ startup_playback: 'paused' }));
+  setPageVisibility(harness, 'hidden');
+  setPageVisibility(harness, 'visible');
+  assert.equal(card._playing, false);
+  assert.ok(!harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500));
+  setConnected(card, false);
+});
+
+test('time labels follow the Home Assistant server zone and 12-hour preference', async () => {
+  const harness = createHarness();
+  const hass = {
+    ...issueHass(),
+    config: { latitude: -27.55, longitude: 153.08, time_zone: 'Australia/Perth' },
+    locale: { time_zone: 'server', time_format: '12' },
+  };
+  const card = await initializeCard(harness, issueConfig({ startup_playback: 'paused' }), hass);
+  const newest = card._timestamps.at(-1);
+  const expected = new Intl.DateTimeFormat('en-AU', {
+    hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Australia/Perth',
+  }).format(new Date(newest));
+  assert.equal(timeLabel(card), expected);
+  assert.equal(timeline(card).children.at(-1).getAttribute('aria-label'), `Show ${expected}`);
+  setConnected(card, false);
+});
+
+test('playback only rewrites the timeline dots whose state changed', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({ frame_count: 5 }));
+  const dots = timeline(card).children;
+  const writes = dots.map(() => 0);
+  dots.forEach((dot, index) => {
+    const setAttribute = dot.setAttribute.bind(dot);
+    dot.setAttribute = (name, value) => {
+      writes[index] += 1;
+      setAttribute(name, value);
+    };
+  });
+
+  // Frame 4 -> 0: only the two dots that change pressed state are written.
+  runAnimationStep(harness);
+  assert.equal(activeFrameIndex(card), 0);
+  assert.deepEqual(writes, [1, 0, 0, 0, 1]);
+  setConnected(card, false);
+});
+
+function frameSpacingHours(card) {
+  return [...new Set(card._timestamps.slice(1).map((time, index) =>
+    (Date.parse(time) - Date.parse(card._timestamps[index])) / 3_600_000))];
+}
+
+test('forecast frame spacing plays more days of a forecast and leaves radar untouched', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({
+    layer: 'air_temperature', forecast_step_hours: 12, show_layer_switcher: true, show_layer_label: true,
+  }));
+  assert.equal(card._timestamps.length, 9);
+  assert.deepEqual(frameSpacingHours(card), [12], 'every frame is 12 hours after the last');
+  assert.ok(harness.tileRequests.some((request) => request.url.includes(`time=${card._timestamps.at(-1)}`)),
+    'the spaced-out frames are the ones requested');
+
+  // Observed radar ignores the forecast setting.
+  await card._setLayer('reflectivity');
+  assertShowsProduct(card, 'reflectivity');
+  assert.deepEqual(frameSpacingHours(card), [5 / 60]);
+
+  // Daily spacing stops where BOM's forecast is always published.
+  card.setConfig(issueConfig({ layer: 'forecast_rain_chance_3hr', forecast_step_hours: 24 }));
+  await flushUntil(() => harness.leafletState.maps.length === 2 && timeline(card)?.children.length === 6);
+  assert.deepEqual(frameSpacingHours(card), [24]);
+  setConnected(card, false);
+});
+
+test('invalid forecast spacing falls back to every published frame', async () => {
+  for (const forecast_step_hours of [undefined, 5, 'weekly', 0]) {
+    const harness = createHarness();
+    const card = await initializeCard(harness, issueConfig({ layer: 'air_temperature', forecast_step_hours }));
+    assert.equal(card._config.forecast_step_hours, 3);
+    assert.deepEqual(frameSpacingHours(card), [3]);
+    setConnected(card, false);
+  }
+});
+
+test('editor round-trips forecast frame spacing and omits the default from saved YAML', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  editor.hass = issueHass();
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 'invalid' }));
+  assert.equal(editor.shadowRoot.getElementById('forecast_step_hours').value, '3');
+  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 24 hours of this forecast\. Space frames further apart/);
+  let config;
+  editor.addEventListener('config-changed', event => { config = event.detail.config; });
+  for (const hours of [6, 12, 24, 3]) {
+    const select = editor.shadowRoot.getElementById('forecast_step_hours');
+    select.value = String(hours);
+    select.dispatchEvent({ type: 'change', target: select });
+    assert.equal(config.forecast_step_hours, hours === 3 ? undefined : hours);
+    assert.equal(Object.hasOwn(config, 'forecast_step_hours'), hours !== 3);
+    assert.equal(config.frame_count, 9);
+    editor.setConfig(config);
+    assert.equal(editor.shadowRoot.getElementById('forecast_step_hours').value, String(hours));
+  }
+  // The help text states what the current layer, frame count and spacing play.
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 12 }));
+  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 4 days of this forecast/);
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 12, frame_count: 4 }));
+  assert.match(editor.shadowRoot.innerHTML, /4 frames play the next 36 hours of this forecast/);
+  editor.setConfig(issueConfig({ layer: 'wave_total_height', forecast_step_hours: 24 }));
+  assert.match(editor.shadowRoot.innerHTML, /3 frames play the next 2 days of this forecast\. BOM forecasts this layer fewer days ahead/);
+  editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 24, frame_count: 1 }));
+  assert.match(editor.shadowRoot.innerHTML, /One frame shows the start of this forecast/);
+  // Radar layers explain that the setting does not apply to them.
+  editor.setConfig(issueConfig({ layer: 'reflectivity' }));
+  assert.match(editor.shadowRoot.innerHTML, /Applies to 3-hourly forecast layers/);
+});
+
+test('a station card plays 90 minutes by default and up to two hours, while the national map keeps nine frames', async () => {
+  // BOM holds 22 station frames here (it keeps between 18 and about 26).
+  const startStation = async (overrides) => {
+    const harness = createHarness();
+    const api = createStationApi();
+    api.frames = stationFrames(22);
+    const config = stationConfig(overrides);
+    delete config.frame_count;
+    Object.assign(config, overrides);
+    const card = new harness.Card();
+    card.setConfig(config);
+    card.hass = api.decorate(issueHass());
+    setConnected(card, true);
+    await flushLong(() => card._committedSource === 'station' &&
+      card.shadowRoot.getElementById('loading')?.classList.contains('hidden'), 'station card did not start');
+    return { harness, api, card };
+  };
+
+  // No frame_count: 18 frames, 85 minutes from first to last.
+  let { api, card } = await startStation({});
+  assert.equal(card._config.frame_count, 18);
+  assert.equal(card._timestamps.length, 18);
+  assert.equal(timeline(card).children.length, 18);
+  assert.deepEqual(card._timestamps, api.frames.slice(-18).map((frame) => frame.time), 'the newest 18 frames');
+  assert.equal((Date.parse(card._timestamps.at(-1)) - Date.parse(card._timestamps[0])) / 60_000, 85);
+  setConnected(card, false);
+
+  // Asking for the maximum plays everything BOM has, up to 24.
+  ({ api, card } = await startStation({ frame_count: 24 }));
+  assert.equal(card._timestamps.length, 22, 'all 22 available frames');
+  setConnected(card, false);
+  ({ card } = await startStation({ frame_count: 99 }));
+  assert.equal(card._config.frame_count, 24, 'clamped to two hours');
+  setConnected(card, false);
+  ({ card } = await startStation({ frame_count: 6 }));
+  assert.equal(card._timestamps.length, 6, 'a shorter loop is honoured');
+  setConnected(card, false);
+
+  // When station imagery is unavailable the fallback mosaic has the national nine.
+  const harness = createHarness();
+  const offline = createStationApi();
+  offline.missing = true;
+  const fallback = new harness.Card();
+  const config = stationConfig();
+  delete config.frame_count;
+  fallback.setConfig(config);
+  fallback.hass = offline.decorate(issueHass());
+  setConnected(fallback, true);
+  await flushLong(() => fallback._committedSource === 'mosaic' && timeline(fallback)?.children.length === 9,
+    'fallback mosaic did not load nine frames');
+  assert.equal(fallback._config.frame_count, 18);
+  assert.equal(fallback._timestamps.length, 9);
+  setConnected(fallback, false);
+
+  // A national card never asks BOM for more than nine frames, whatever is saved.
+  const national = await initializeCard(createHarness(), { ...issueConfig(), frame_count: 9 });
+  national.setConfig({ ...issueConfig(), frame_count: 24 });
+  assert.equal(national._config.frame_count, 9);
+  setConnected(national, false);
+});
+
+test('editor moves the loop length with the radar view and offers the longer station loop', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  const emitted = [];
+  editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
+  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  editor.setConfig(issueConfig());
+  const frames = () => editor.shadowRoot.getElementById('frame_count');
+  assert.equal(frames().value, '9');
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="9"/);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /frame-count-help/);
+
+  // A full national loop becomes the 90-minute station default.
+  chooseRadioView(editor, 'station');
+  assert.equal(emitted.at(-1).frame_count, 18);
+  assert.equal(frames().value, '18');
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24"/);
+  assert.match(editor.shadowRoot.innerHTML, /Station radar plays up to 24 frames, about two hours/);
+
+  // The station loop can be set to its two-hour maximum.
+  frames().value = '24';
+  frames().dispatchEvent({ type: 'change', target: frames() });
+  assert.equal(emitted.at(-1).frame_count, 24);
+
+  // Back on the national map the loop fits BOM's nine frames.
+  chooseRadioView(editor, 'national');
+  assert.equal(emitted.at(-1).frame_count, 9);
+  assert.equal(frames().value, '9');
+
+  // A deliberately short loop is kept in both directions.
+  frames().value = '4';
+  frames().dispatchEvent({ type: 'change', target: frames() });
+  chooseRadioView(editor, 'station');
+  assert.equal(emitted.at(-1).frame_count, 4);
+  chooseRadioView(editor, 'national');
+  assert.equal(emitted.at(-1).frame_count, 4);
+
+  // A station card saved without a frame count shows its 18-frame default.
+  editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713' });
+  assert.equal(frames().value, '18');
 });

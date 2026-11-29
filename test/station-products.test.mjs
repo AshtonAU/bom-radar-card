@@ -197,7 +197,7 @@ test('station images are shared between cards and failed requests are retried', 
   assert.equal(first, second);
   assert.equal(requests.length, 2, 'one failed attempt, then one shared successful request');
 
-  for (let index = 0; index < 70; index += 1) await fetchStationImage(hass, `/api/bom_radar_station/IDR043/frames/x${index}.png`);
+  for (let index = 0; index < 140; index += 1) await fetchStationImage(hass, `/api/bom_radar_station/IDR043/frames/x${index}.png`);
   await fetchStationImage(hass, path);
   assert.equal(requests.filter((request) => request === path).length, 3, 'the cache is bounded and evicts the oldest');
   clearSharedStationImages();

@@ -33,7 +33,7 @@ export const STATION_CATALOGUE_TIMEOUT_MS = 45_000;
 export const STATION_STARTUP_WAIT_MS = 8_000;
 // An availability check that failed is asked again after this long.
 export const STATION_CATALOGUE_RETRY_MS = 60_000;
-const SHARED_IMAGE_CACHE_LIMIT = 64;
+const SHARED_IMAGE_CACHE_LIMIT = 128;
 const CATALOGUE_STATUS_TTL_MS = 5 * 60_000;
 const FRAME_ID = /^\d{12}$/;
 const PRODUCT_ID = /^IDR(\d{2,3})([1-4])$/;
