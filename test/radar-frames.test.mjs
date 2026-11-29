@@ -65,6 +65,16 @@ test('commit waits for the preferred frame, then falls back to the nearest usabl
   assert.equal(findNearestReadyFrame([F, F, R], 0), 2);
 });
 
+test('a complete sequence waits until every frame has loaded or failed, within the deadline', () => {
+  const [R, P, F] = [FRAME_READY, FRAME_PENDING, FRAME_FAILED];
+  const all = { waitForAll: true };
+  assert.equal(chooseCommitFrame([P, P, R], 0, all), null, 'the newest frame alone is not the sequence');
+  assert.equal(chooseCommitFrame([R, P, R], 0, all), null, 'even when the preferred first frame is ready');
+  assert.equal(chooseCommitFrame([R, F, R], 0, all), 0);
+  assert.equal(chooseCommitFrame([F, R, R], 0, all), 1);
+  assert.equal(chooseCommitFrame([P, P, R], 0, { ...all, timedOut: true }), 2, 'the deadline still bounds the wait');
+});
+
 test('playback skips loading and failed frames and knows when a one-shot pass is over', () => {
   const R = FRAME_READY;
   const P = FRAME_PENDING;

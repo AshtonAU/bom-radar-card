@@ -11,3 +11,6 @@ AGENTS.md
 test/harness/
 test/recon/
 test/screenshots/
+
+# Python bytecode (companion integration)
+__pycache__/
