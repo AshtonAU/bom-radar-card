@@ -71,6 +71,7 @@ import {
   getStationProductId,
   getStationRanges,
   getStationsWithProducts,
+  isStationIntegrationLoaded,
   isStationManifestFresh,
   loadStationImage,
   normalizeStationProductValue,
@@ -78,6 +79,13 @@ import {
   parseStationProductId,
   withStationDeadline,
 } from './station-products.js';
+import {
+  DIRECT_STATION_MAX_FRAMES,
+  getDirectFrameUrl,
+  getDirectLayerUrl,
+  getDirectStationManifest,
+  loadDirectStationImage,
+} from './station-direct.js';
 import { searchRadarStations } from './station-search.js';
 import {
   createImageAvailabilityProbe,
@@ -97,7 +105,7 @@ import { getLayerPickerBounds } from './layer-picker-layout.js';
 import { UI_THEME_CSS, getUiTheme, normalizeUiTheme, syncUiTheme, observeUiTheme } from './ui-theme.js';
 import { createAutoHideControls } from './auto-hide-controls.js';
 
-const CARD_VERSION = '1.16.0';
+const CARD_VERSION = '1.17.0';
 const DEFAULT_ACCENT_COLOR = '#00BCD4';
 const DEFAULT_UI_ACCENT_COLOR = '#F8FAFC';
 
@@ -912,8 +920,15 @@ ha-card {
   inset: 0;
   z-index: 3;
   overflow: hidden;
-  background: #10161d;
+  /* A quiet surround in the dashboard's own tone, so BOM's picture is the
+     only strong colour on the card. */
+  background: color-mix(in srgb, var(--bom-text) 8%, var(--bom-surface));
   border-radius: var(--bom-card-radius, var(--ha-card-border-radius, var(--ha-border-radius-lg, 12px)));
+}
+/* The optional title sits beside the picture where there is room, and
+   otherwise in a band of its own above it: it never covers the radar. */
+.card-content.has-station-label-inset .station-viewport {
+  top: var(--bom-station-label-inset, 40px);
 }
 .station-scene[hidden] {
   display: none;
@@ -1527,6 +1542,7 @@ class BomRadarCard extends HTMLElement {
     this._stationFresh = false;
     this._stationProblem = null;
     this._stationProblemLogged = null;
+    this._stationDirectFallbackLogged = false;
     this._stationRefreshInFlight = null;
     this._resolvedBasemapStyle = null;
     this._lightning = null;
@@ -2422,9 +2438,36 @@ class BomRadarCard extends HTMLElement {
     this._syncLayerBadgeVisibility();
   }
 
+  // Keep the classic radar title off the picture. Where the letterboxed
+  // picture would sit under the title, the picture moves down to make room.
+  // The decision uses the picture's position without that shift, so it is
+  // stable from one measurement to the next.
+  _syncStationLabelInset(content) {
+    const badge = content.querySelector('.station-badge');
+    const viewport = this._committedSource === 'station' ? this._stationScene?.root.querySelector('.station-viewport') : null;
+    let inset = 0;
+    if (badge && viewport) {
+      const card = content.getBoundingClientRect();
+      const area = viewport.getBoundingClientRect();
+      const label = badge.getBoundingClientRect();
+      const width = area.right - area.left;
+      const height = area.bottom - card.top;
+      if (width > 0 && height > 0 && label.right > label.left) {
+        const side = Math.min(width, height);
+        const left = area.left + (width - side) / 2;
+        const top = card.top + (height - side) / 2;
+        const covers = label.right > left && label.left < left + side && label.bottom > top;
+        if (covers) inset = Math.ceil(label.bottom - card.top + 8);
+      }
+    }
+    content.classList.toggle('has-station-label-inset', inset > 0);
+    if (inset > 0) content.style.setProperty('--bom-station-label-inset', `${inset}px`);
+  }
+
   _syncLayerBadgeVisibility() {
     const content = this.shadowRoot.querySelector('.card-content');
     if (!content) return;
+    this._syncStationLabelInset(content);
     const badge = content.querySelector('.layer-badge');
     if (!badge) {
       content.classList.remove('has-crowded-label');
@@ -2503,12 +2546,16 @@ class BomRadarCard extends HTMLElement {
 
     if (this._committedSource === 'station') {
       // Station artwork carries its own range rings and BOM credit; the map
-      // legend and controls describe the mosaic and are hidden.
+      // legend and controls describe the mosaic and are hidden. BOM prints the
+      // station, range and time on the picture, so the title is optional here
+      // as it is on the national map.
       const product = this._getStationProduct();
       previousLegend?.remove();
       content.classList.remove('has-top-legend');
       this._syncMapToolbar();
-      map.insertAdjacentHTML('beforebegin', `<div class="layer-badge station-badge">${escapeHtml(`${product.label} · station radar`)}</div>`);
+      if (this._config.show_layer_label) {
+        map.insertAdjacentHTML('beforebegin', `<div class="layer-badge station-badge">${escapeHtml(`${product.label} · classic radar`)}</div>`);
+      }
       this._syncLayerBadgeVisibility();
       return;
     }
@@ -2860,10 +2907,11 @@ class BomRadarCard extends HTMLElement {
   // Resolves once the scene shows the product's overlays at `version`, the
   // integration's identifier for their content. An older integration sends
   // none, and its overlays load once.
-  _ensureStationScene(product, version = null) {
+  _ensureStationScene(product, version = null, source = 'integration') {
     const content = this.shadowRoot.querySelector('.card-content');
     if (!content) return Promise.reject(new Error('Card is not rendered'));
-    if (this._stationScene && (this._stationScene.productId !== product.id || !content.contains(this._stationScene.root))) {
+    if (this._stationScene && (this._stationScene.productId !== product.id ||
+      this._stationScene.source !== source || !content.contains(this._stationScene.root))) {
       this._disposeStationScene();
     }
     if (!this._stationScene) {
@@ -2871,7 +2919,7 @@ class BomRadarCard extends HTMLElement {
       root.className = 'station-scene';
       root.hidden = true;
       root.setAttribute('role', 'img');
-      root.setAttribute('aria-label', `${product.label} BOM radar station imagery`);
+      root.setAttribute('aria-label', `${product.label} BOM classic radar imagery`);
       const viewport = document.createElement('div');
       viewport.className = 'station-viewport';
       const box = document.createElement('div');
@@ -2887,7 +2935,7 @@ class BomRadarCard extends HTMLElement {
       STATION_IMAGE_LAYERS_ABOVE.forEach((name) => box.appendChild(images[name]));
       content.appendChild(root);
       this._stationScene = {
-        productId: product.id, root, box, frames, images, loaders: [], shown: false, version: null, pending: null,
+        productId: product.id, source, root, box, frames, images, loaders: [], shown: false, version: null, pending: null,
       };
     }
     const scene = this._stationScene;
@@ -2899,9 +2947,11 @@ class BomRadarCard extends HTMLElement {
     const query = version ? `?v=${encodeURIComponent(version)}` : '';
     const images = this._createStationOverlayImages();
     const loaders = Object.entries(images).map(([name, image]) => {
-      const loader = loadStationImage(
-        this._hass, getStationApiPath(product, `layers/${name}.png${query}`), image, product.size, STATION_MIN_OVERLAY_SIZE,
-      );
+      const loader = source === 'direct'
+        ? loadDirectStationImage(getDirectLayerUrl(product.id, name), image, product.size, STATION_MIN_OVERLAY_SIZE, STATION_IMAGE_TIMEOUT_MS)
+        : loadStationImage(
+          this._hass, getStationApiPath(product, `layers/${name}.png${query}`), image, product.size, STATION_MIN_OVERLAY_SIZE,
+        );
       // Draw a slightly short overlay unscaled from the top-left, as BOM does.
       loader.ready.then(({ width, height }) => {
         image.style.width = `${(width / product.size) * 100}%`;
@@ -2950,7 +3000,9 @@ class BomRadarCard extends HTMLElement {
     image.alt = '';
     image.style.opacity = '0';
     this._stationScene.frames.appendChild(image);
-    const loader = loadStationImage(this._hass, getStationApiPath(product, `frames/${frame.id}.png`), image, product.size);
+    const loader = this._stationScene.source === 'direct'
+      ? loadDirectStationImage(getDirectFrameUrl(product.id, frame.id), image, product.size, product.size, STATION_IMAGE_TIMEOUT_MS)
+      : loadStationImage(this._hass, getStationApiPath(product, `frames/${frame.id}.png`), image, product.size);
     let state = FRAME_PENDING;
     const layer = {
       stationFrame: frame,
@@ -3026,6 +3078,34 @@ class BomRadarCard extends HTMLElement {
     });
   }
 
+  // Classic radar comes through the BOM Radar Station integration when it is
+  // set up (BOM's FTP feed, with up to two hours of frames), and otherwise
+  // straight from BOM's classic radar pages (45 minutes). If the integration
+  // cannot be asked, the direct route still shows the station.
+  async _loadStationManifest(product) {
+    const direct = () => withStationDeadline(
+      getDirectStationManifest(product), STATION_MANIFEST_TIMEOUT_MS, `${product.id} classic radar frames`,
+    );
+    if (!isStationIntegrationLoaded(this._hass)) return direct();
+    try {
+      // A reply after the deadline is ignored; the next poll asks again.
+      const manifest = parseStationManifest(await withStationDeadline(
+        this._hass.callApi('GET', `bom_radar_station/${product.id}/manifest`),
+        STATION_MANIFEST_TIMEOUT_MS, `${product.id} station manifest`,
+      ), product);
+      this._stationDirectFallbackLogged = false;
+      return { ...manifest, source: 'integration' };
+    } catch (error) {
+      const fallback = await direct().catch(() => null);
+      if (!fallback || fallback.status !== 'ok') throw error;
+      if (!this._stationDirectFallbackLogged) {
+        console.warn(`BOM Radar Card: the BOM Radar Station integration could not supply ${product.id}; loading it from BOM directly`, error);
+      }
+      this._stationDirectFallbackLogged = true;
+      return fallback;
+    }
+  }
+
   _logStationProblem(product, error) {
     if (this._stationProblemLogged === this._stationProblem) return;
     console.warn({
@@ -3041,12 +3121,9 @@ class BomRadarCard extends HTMLElement {
     let manifest = null;
     let problem = null;
     try {
-      // A reply after the deadline is ignored; the next poll asks again.
-      manifest = parseStationManifest(await withStationDeadline(
-        this._hass.callApi('GET', `bom_radar_station/${product.id}/manifest`),
-        STATION_MANIFEST_TIMEOUT_MS, `${product.id} station manifest`,
-      ), product);
-      problem = isStationManifestFresh(manifest) ? null : manifest.status === 'loading' ? 'loading' : 'stale';
+      manifest = await this._loadStationManifest(product);
+      problem = isStationManifestFresh(manifest) ? null : manifest.status === 'loading' ? 'loading'
+        : manifest.status === 'unavailable' ? 'unavailable' : 'stale';
     } catch (error) {
       if (!current()) return false;
       problem = classifyStationError(error, this._hass);
@@ -3083,7 +3160,7 @@ class BomRadarCard extends HTMLElement {
       }
       const isCurrent = () => current() && this._stationFresh;
       try {
-        await this._ensureStationScene(product, manifest.layersVersion);
+        await this._ensureStationScene(product, manifest.layersVersion, manifest.source);
         if (!current()) return false;
         // Wait on the newest frame: station mode needs a fresh frame decoded.
         const result = await this._prepareFrameSet({
@@ -3291,9 +3368,9 @@ class BomRadarCard extends HTMLElement {
       case 'loading':
         return [`Loading ${label}`, `The BOM Radar Station integration is fetching ${label} for the first time.`];
       case 'pending':
-        return [`Waiting for ${label}`, `${label} station imagery is taking longer than usual to load. The card switches to it once a fresh frame loads.`];
+        return [`Waiting for ${label}`, `${label} classic radar is taking longer than usual to load. The card switches to it once a fresh frame loads.`];
       default:
-        return [`${label} unavailable`, `${label} station imagery is not current. The card returns to it once a fresh frame loads.`];
+        return [`${label} unavailable`, `${label} classic radar is not current. The card returns to it once a fresh frame loads.`];
     }
   }
 
@@ -3690,9 +3767,11 @@ class BomRadarCardEditor extends HTMLElement {
     const blitzLoaded = isBlitzortungLoaded(this._hass);
     // A station card plays BOM's longer station history.
     const stationFrames = Boolean(getStationProduct(cfg.station_product));
-    const frameCount = stationFrames
-      ? clampInteger(cfg.frame_count, DEFAULT_STATION_FRAMES, 1, MAX_STATION_FRAMES)
-      : clampInteger(cfg.frame_count, MAX_MOSAIC_FRAMES, 1, MAX_MOSAIC_FRAMES);
+    const stationIntegration = isStationIntegrationLoaded(this._hass);
+    const frameCount = clampInteger(cfg.frame_count, MAX_MOSAIC_FRAMES, 1, MAX_MOSAIC_FRAMES);
+    // A classic radar card left blank plays as much as its source has.
+    const stationFrameCount = isBlankConfigValue(cfg.frame_count) ? ''
+      : clampInteger(cfg.frame_count, DEFAULT_STATION_FRAMES, 1, MAX_STATION_FRAMES);
     const additionalBomReferenceLayers = Object.entries(BOM_REFERENCE_OVERLAY_STYLES)
       .filter(([key]) => !['state_borders', 'towns_and_cities'].includes(key));
     this.shadowRoot.innerHTML = `
@@ -3883,8 +3962,11 @@ class BomRadarCardEditor extends HTMLElement {
           </div>
           <div class="row">
             <label for="frame_count">Frames per loop</label>
-            <input type="number" id="frame_count" min="1" max="${stationFrames ? MAX_STATION_FRAMES : MAX_MOSAIC_FRAMES}" ${stationFrames ? 'aria-describedby="frame-count-help"' : ''} value="${escapeHtml(frameCount)}">
-            ${stationFrames ? `<div class="help-text" id="frame-count-help">Station radar plays up to ${MAX_STATION_FRAMES} frames, about two hours. BOM keeps between 90 minutes and two hours, so ${DEFAULT_STATION_FRAMES} frames always fill.</div>` : ''}
+            ${stationFrames ? `<input type="number" id="frame_count" min="1" max="${MAX_STATION_FRAMES}" aria-describedby="frame-count-help" placeholder="${stationIntegration ? DEFAULT_STATION_FRAMES : DIRECT_STATION_MAX_FRAMES}" value="${escapeHtml(stationFrameCount)}">
+            <div class="help-text" id="frame-count-help">${stationIntegration
+              ? `Classic radar plays up to ${MAX_STATION_FRAMES} frames, about two hours. Left blank it plays ${DEFAULT_STATION_FRAMES}, about 90 minutes, which BOM always has.`
+              : `BOM&apos;s classic radar pages hold ${DIRECT_STATION_MAX_FRAMES} frames, 45 minutes. With the BOM Radar Station integration, classic radar plays up to ${MAX_STATION_FRAMES}.`}</div>`
+              : `<input type="number" id="frame_count" min="1" max="${MAX_MOSAIC_FRAMES}" value="${escapeHtml(frameCount)}">`}
           </div>
           <div class="row">
             <label for="forecast_step_hours">Forecast frames</label>
@@ -3894,7 +3976,7 @@ class BomRadarCardEditor extends HTMLElement {
               ).join('')}
             </select>
             <div class="help-text" id="forecast-step-help">${describeForecastSpan(
-              getBomLayerConfig(activeEditorLayer), Math.min(frameCount, MAX_MOSAIC_FRAMES), normalizeForecastStepHours(cfg.forecast_step_hours),
+              getBomLayerConfig(activeEditorLayer), frameCount, normalizeForecastStepHours(cfg.forecast_step_hours),
             )}</div>
           </div>
           <div class="row-inline">
@@ -4105,29 +4187,27 @@ class BomRadarCardEditor extends HTMLElement {
       notices.push(['radar-station-warning', true, `${escapeHtml(describeUnusableRadarStation(cfg.radar_station))} This card opens at your custom centre or home location until you choose another radar.`]);
     } else if (stationMode && !stationProduct) {
       notices.push(['station-warning', true, `${escapeHtml(describeUnsupportedStationProduct(stationValue))} The card shows the national map until you choose a station and range.`]);
-    } else if (stationMode && !companionLoaded) {
-      notices.push(['station-install-help', true, `Station radar needs the BOM Radar Station integration, set up once for this Home Assistant server. <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">Installation guide</a>. Until it is set up, the card shows the national map and says so.`]);
     } else if (stationMode && publishing && !publishing.has(stationProduct.id)) {
       notices.push(['station-warning', true, `BOM isn&apos;t publishing ${escapeHtml(stationProduct.label)} right now. Your choice is kept, and the card shows the national map until it returns.`]);
     }
     const help = stationMode
-      ? 'Experimental. Shows BOM&apos;s own image for this radar at a fixed scale, with its range rings and place names. If it stops updating, the card shows the national map and says so.'
+      ? 'BOM&apos;s classic picture of one radar at a fixed scale, with its own range rings and place names. Experimental: if it stops updating, the card shows the national map and says so.'
       : 'Centre the national radar mosaic on a radar site. This does not isolate that radar&apos;s observations. Your home marker stays in place.';
-    const describedBy = [...notices.map(([id]) => id), 'radar-station-help'].join(' ');
-
-    // Station radar is experimental and needs its integration, so the choice
-    // appears only once that is set up, or on a card that already uses it
-    // (to explain what is missing and to switch back). YAML works either way.
-    const offerStationView = stationMode || companionLoaded;
+    // Where the classic images come from, and what the optional integration adds.
+    const sourceHelp = !stationMode || !stationProduct ? ''
+      : companionLoaded
+        ? 'Loaded through the BOM Radar Station integration, with loops up to two hours.'
+        : `Loaded from BOM&apos;s classic radar pages, which hold 45 minutes of frames. For loops up to two hours, add the optional <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">BOM Radar Station integration</a>.`;
+    const describedBy = [...notices.map(([id]) => id), 'radar-station-help', ...(sourceHelp ? ['station-source-help'] : [])].join(' ');
 
     return `
-          ${offerStationView ? `<fieldset class="radar-view">
+          <fieldset class="radar-view">
             <legend class="field-label">Radar view</legend>
             <div class="segmented">
               <label class="segment"><input type="radio" id="radar_view_national" name="radar_view" value="national" ${stationMode ? '' : 'checked'}><span>National map</span></label>
-              <label class="segment"><input type="radio" id="radar_view_station" name="radar_view" value="station" ${stationMode ? 'checked' : ''}><span>Station radar</span></label>
+              <label class="segment"><input type="radio" id="radar_view_station" name="radar_view" value="station" ${stationMode ? 'checked' : ''}><span>Classic radar</span></label>
             </div>
-          </fieldset>` : ''}
+          </fieldset>
           <div class="row">
             <div class="station-row${showRange ? ' has-range' : ''}">
               <div class="row">
@@ -4146,6 +4226,7 @@ class BomRadarCardEditor extends HTMLElement {
             </div>
             ${notices.map(([id, warning, html]) => `<div class="help-text${warning ? ' editor-warning' : ''}" id="${id}" role="status">${html}</div>`).join('')}
             <div class="help-text" id="radar-station-help">${help}</div>
+            ${sourceHelp ? `<div class="help-text" id="station-source-help">${sourceHelp}</div>` : ''}
           </div>
           ${!stationMode && selectedRadar ? `${this._toggle('show_range_rings', 'Distance rings around radar', cfg.show_range_rings === true, 'range-rings-help')}
           <div class="help-text" id="range-rings-help">Show distances in kilometres at zoom 6 and above, on rain rate, reflectivity and estimated rain 1 hr. Rings are distance guides, not coverage boundaries.</div>` : ''}
@@ -4528,13 +4609,12 @@ class BomRadarCardEditor extends HTMLElement {
       }
     });
 
-    // Switching view moves the loop length with it: a full national loop
-    // becomes the station default, and a station loop fits the national nine.
-    // A shorter loop someone chose is kept.
-    if (viewChange === 'station' && !(config.frame_count < MAX_MOSAIC_FRAMES)) {
-      config.frame_count = DEFAULT_STATION_FRAMES;
-    } else if (viewChange === 'national' && config.frame_count > MAX_MOSAIC_FRAMES) {
-      config.frame_count = MAX_MOSAIC_FRAMES;
+    // Switching view resets a loop length the other view cannot use: a full
+    // national loop becomes classic radar's own default, and a longer classic
+    // loop returns to the national nine. A shorter loop someone chose is kept.
+    if ((viewChange === 'station' && !(config.frame_count < MAX_MOSAIC_FRAMES)) ||
+      (viewChange === 'national' && config.frame_count > MAX_MOSAIC_FRAMES)) {
+      delete config.frame_count;
     }
 
     const toggleFields = [

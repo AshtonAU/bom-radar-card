@@ -437,6 +437,11 @@ class FakeImageElement extends FakeElement {
     requests.push(request);
     Promise.resolve(this.ownerDocument.tileResponder(url, request)).then((available) => {
       if (available === undefined || this.attributes.src !== url) return;
+      // An object response is an image of that size (classic radar images).
+      if (available && typeof available === 'object') {
+        this.naturalWidth = available.width;
+        this.naturalHeight = available.height;
+      }
       if (available) this.onload?.();
       else this.onerror?.();
     });
@@ -949,9 +954,12 @@ function evaluateLifecycleBundle(sandbox) {
   new vm.Script(lifecycleBundle, { filename: 'bom-radar-card.lifecycle-bundle.js' }).runInContext(sandbox);
 }
 
+// BOM's classic radar pages are unreachable unless a test serves them.
+const CLASSIC_SITE = 'https://reg.bom.gov.au/';
+
 function createHarness({
   tileLayerThrows = false,
-  imageResponder = () => true,
+  imageResponder = (url) => !url.startsWith(CLASSIC_SITE),
   tileResponder = () => true,
   renderControlContainers = false,
 } = {}) {
@@ -3835,7 +3843,7 @@ test('editor preserves custom centre when switching away from a selected radar',
   assert.equal(config.center_longitude, 150.5);
   editor.setConfig(config);
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, '');
-  assert.equal(editor.shadowRoot.getElementById('radar_view_national'), null, 'no view choice without the integration');
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
   assert.equal(editor.shadowRoot.getElementById('center_latitude').value, '-31.5');
   assert.equal(editor.shadowRoot.getElementById('center_longitude').value, '150.5');
 });
@@ -3908,7 +3916,7 @@ function timeLabel(card) {
 }
 
 async function failTilesThroughRetry(harness, count) {
-  await flushUntil(
+  await flushLong(
     () => harness.scheduler.activeTimeoutDelays().filter((delay) => delay === 1000).length >= count,
     `expected ${count} tile retries to be scheduled`,
   );
@@ -4533,7 +4541,7 @@ function createStationApi() {
     imageRequests: [],
     missing: false,
     offline: false,
-    components: [],
+    components: ['bom_radar_station'],
     status: 'ok',
     frames: stationFrames(),
     corrupt: new Set(),
@@ -4618,12 +4626,14 @@ function localTime(iso) {
   });
 }
 
-const stationConfig = (overrides = {}) => issueConfig({ station_product: 'IDR043', show_recenter: true, ...overrides });
+const stationConfig = (overrides = {}) => issueConfig({
+  station_product: 'IDR043', show_recenter: true, show_layer_label: true, ...overrides,
+});
 
 test('fresh station imagery shows BOM\'s square product with its issued times instead of the mosaic', async () => {
   const harness = createHarness();
   const api = createStationApi();
-  const card = await initializeStationCard(harness, api, stationConfig({ show_layer_label: false }));
+  const card = await initializeStationCard(harness, api, stationConfig());
 
   assert.equal(card._committedSource, 'station');
   assert.equal(stationScene(card).hidden, false);
@@ -4639,7 +4649,7 @@ test('fresh station imagery shows BOM\'s square product with its issued times in
   assert.equal(card._currentFrame, 8);
   assert.deepEqual(card._timestamps, api.frames.map((frame) => frame.time));
   assert.equal(timeLabel(card), localTime(api.frames.at(-1).time), 'the label is the issued time of the shown frame');
-  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle 128 km · station radar</);
+  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle 128 km · classic radar</);
   assert.equal(radarFrameLayers(card).length, 0, 'no mosaic tiles are downloaded while the station is current');
   assert.equal(radarStatus(card), null);
   const newcastle = getRadarStation('4');
@@ -4841,24 +4851,111 @@ test('a station poll that recovers with unchanged frames clears the failed fallb
   setConnected(card, false);
 });
 
-test('a missing companion integration shows the labelled national mosaic and logs once', async () => {
-  const harness = createHarness();
-  const api = createStationApi();
-  api.missing = true;
-  const card = await initializeStationCard(harness, api, stationConfig());
+// BOM's classic radar pages as a browser sees them: frames and overlays load
+// as 512 px images, and a frame that does not exist fails to load.
+function createClassicSite({ reachable = true } = {}) {
+  const site = { reachable, missing: new Set(), requests: [] };
+  const respond = (url) => {
+    if (!url.startsWith(CLASSIC_SITE)) return true;
+    site.requests.push(url);
+    if (!site.reachable) return false;
+    const frame = url.match(/\/radar\/IDR\d+\.T\.(\d{12})\.png$/)?.[1];
+    return frame && site.missing.has(frame) ? false : { width: 512, height: 512 };
+  };
+  site.harness = createHarness({ imageResponder: (url) => Boolean(respond(url)), tileResponder: respond });
+  return site;
+}
+
+const withoutIntegration = () => Object.assign(createStationApi(), { components: [] });
+
+test('without the integration, classic radar loads straight from BOM with a 45-minute loop', async () => {
+  const site = createClassicSite();
+  const api = withoutIntegration();
+  const config = stationConfig();
+  delete config.frame_count;
+  const card = new site.harness.Card();
+  card.setConfig(config);
+  card.hass = api.decorate(issueHass());
+  setConnected(card, true);
+  await flushLong(() => card._committedSource === 'station' &&
+    card.shadowRoot.getElementById('loading')?.classList.contains('hidden'), 'classic radar did not start');
+
+  assert.equal(api.manifestRequests, 0, 'Home Assistant is not asked for station data');
+  assert.equal(api.imageRequests.length, 0);
+  assert.equal(card._timestamps.length, 9, 'the 45 minutes BOM keeps on its pages');
+  assert.equal(timeline(card).children.length, 9);
+  assert.deepEqual(frameSpacingHours(card), [5 / 60]);
+  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle 128 km · classic radar</);
+  assert.equal(radarStatus(card), null);
+
+  const scene = stationScene(card);
+  const frames = scene.querySelectorAll('.station-frame');
+  assert.equal(frames.length, 9);
+  assert.deepEqual(
+    frames.map((frame) => frame.src).sort(),
+    [...card._timestamps].map((time) => `https://reg.bom.gov.au/radar/IDR043.T.${time.replace(/[-:TZ]/g, '').slice(0, 12)}.png`),
+    'each frame is BOM\'s own image for its issue time',
+  );
+  assert.ok(frames.every((frame) => frame.referrerPolicy === 'no-referrer'), 'the dashboard address is not sent to BOM');
+  assert.deepEqual(
+    scene.querySelectorAll('.station-layer').map((image) => image.src),
+    ['background', 'topography', 'range', 'locations']
+      .map((layer) => `https://reg.bom.gov.au/products/radar_transparencies/IDR043.${layer}.png`),
+  );
+  assert.equal(new Set(site.requests).size, 13, 'nine frames and four overlays, each address once');
+
+  // A poll with no new frame due asks BOM for nothing.
+  const before = site.requests.length;
+  await runStationPoll(site.harness);
+  assert.equal(site.requests.length, before);
+  assert.equal(card._committedSource, 'station');
+  setConnected(card, false);
+});
+
+test('without the integration and with BOM\'s classic pages unreachable, the card shows the labelled national mosaic', async () => {
+  const site = createClassicSite({ reachable: false });
+  const api = withoutIntegration();
+  const card = await initializeStationCard(site.harness, api, stationConfig());
 
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(radarFrameLayers(card).length, 9);
   assert.equal(radarStatus(card).dataset.state, 'fallback');
-  assert.equal(radarStatus(card).textContent, 'Station integration not found · national mosaic');
-  assert.match(radarStatus(card).title, /needs the BOM Radar Station integration/);
+  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
   assert.match(stationLabel(card), />Newcastle · national mosaic</, 'the mosaic is centred on and labelled for Newcastle');
-  const warnings = harness.consoleMessages.warn.filter(([message]) => /BOM Radar Station integration/.test(message)).length;
-  assert.equal(warnings, 1);
+  assert.equal(api.manifestRequests, 0);
 
-  await [...harness.scheduler.intervals.values()].find((timer) => timer.delay === 60_000).callback();
-  assert.equal(harness.consoleMessages.warn.filter(([message]) => /BOM Radar Station integration/.test(message)).length, 1);
-  assert.equal(api.manifestRequests, 2);
+  // BOM's pages come back: the next search finds the station and the card returns to it.
+  site.reachable = true;
+  setClockOffset(site.harness, 2 * 60_000);
+  await runStationPoll(site.harness);
+  await flushLong(() => card._committedSource === 'station', 'classic radar did not return');
+  assert.equal(radarStatus(card), null);
+  setConnected(card, false);
+});
+
+test('an integration that cannot supply a product gives way to BOM\'s pages, and is said so once', async () => {
+  const site = createClassicSite();
+  const api = createStationApi();
+  api.offline = true;
+  const card = new site.harness.Card();
+  card.setConfig(stationConfig());
+  card.hass = api.decorate(issueHass());
+  setConnected(card, true);
+  await flushLong(() => card._committedSource === 'station' &&
+    card.shadowRoot.getElementById('loading')?.classList.contains('hidden'), 'classic radar did not start');
+  assert.equal(api.manifestRequests, 1, 'the integration was asked first');
+  assert.equal(stationScene(card).querySelectorAll('.station-frame')[0].src.startsWith(CLASSIC_SITE), true);
+  const warned = () => site.harness.consoleMessages.warn.filter(([message]) => /loading it from BOM directly/.test(message)).length;
+  assert.equal(warned(), 1);
+  await runStationPoll(site.harness);
+  assert.equal(warned(), 1, 'later polls do not repeat the warning');
+
+  // Once the integration answers, its frames replace the direct ones.
+  api.offline = false;
+  await runStationPoll(site.harness);
+  await flushLong(() => stationScene(card)?.querySelectorAll('.station-frame')[0]?.src.startsWith('blob:'),
+    'the integration did not take over');
+  assert.equal(card._committedSource, 'station');
   setConnected(card, false);
 });
 
@@ -4910,7 +5007,7 @@ function changeRange(editor, value) {
   select.dispatchEvent({ type: 'change', target: select });
 }
 
-test('editor keeps a saved Newcastle 128 km config and switches between national map and station radar', () => {
+test('editor keeps a saved Newcastle 128 km config and switches between national map and classic radar', () => {
   const harness = createHarness();
   const editor = new harness.Editor();
   const emitted = [];
@@ -4921,7 +5018,8 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
   assert.equal(editor.shadowRoot.getElementById('station_range').value, '128');
   assert.match(html, /<option value="64" >64 km<\/option>\s*<option value="128" selected>128 km<\/option>\s*<option value="256" >256 km<\/option>\s*<option value="512" >512 km<\/option>/);
-  assert.match(html, /id="station-install-help" role="status">Station radar needs the BOM Radar Station integration, set up once for this Home Assistant server\. <a href="https:\/\/github\.com\/AshtonAU\/bom-radar-card\/blob\/main\/companion\/README\.md"/);
+  assert.match(html, /id="station-source-help">Loaded from BOM&apos;s classic radar pages, which hold 45 minutes of frames\. For loops up to two hours, add the optional <a href="https:\/\/github\.com\/AshtonAU\/bom-radar-card\/blob\/main\/companion\/README\.md" target="_blank" rel="noreferrer">BOM Radar Station integration<\/a>\.</);
+  assert.doesNotMatch(html, /class="help-text editor-warning"/, 'classic radar without the integration is not a problem to warn about');
   assert.doesNotMatch(html, /id="center_latitude"/, 'centre coordinates belong to the national map');
   assert.doesNotMatch(html, /id="show_range_rings"/, 'station products carry their own range rings');
 
@@ -4936,52 +5034,43 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   assert.equal(emitted.at(-1).radar_station, '4', 'the national map stays centred on the station');
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
   assert.match(editor.shadowRoot.innerHTML, /id="show_range_rings"/);
-  // Without the integration a national card offers no station view.
-  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
-  assert.doesNotMatch(editor.shadowRoot.innerHTML, /Station radar/);
-
-  // Once the integration is set up the choice appears and works.
-  editor.hass = stationEditorHass({}, async () => catalogueReply());
+  // The choice stays on offer, with or without the integration.
   assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /station-source-help/);
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR043', 'back to the centred radar at 128 km');
   assert.equal(Object.hasOwn(emitted.at(-1), 'radar_station'), false);
 });
 
-test('editor offers station radar only with the integration set up or on a card that already uses it', () => {
+test('editor offers classic radar to everyone and says where its images come from', () => {
   const harness = createHarness();
   const editor = new harness.Editor();
   const emitted = [];
   editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
   editor.hass = issueHass();
   editor.setConfig(issueConfig());
-  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
-  assert.doesNotMatch(editor.shadowRoot.innerHTML, /Radar view<|Station radar|Experimental/);
+  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
+  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, false);
+  assert.match(editor.shadowRoot.innerHTML, /<span>National map<\/span>/);
+  assert.match(editor.shadowRoot.innerHTML, /<span>Classic radar<\/span>/);
 
-  // Picking a radar to centre on still works with the choice hidden.
-  editor._chooseRadarStation('71');
-  assert.equal(emitted.at(-1).radar_station, '71');
-  assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
-  // Unrelated edits never turn a national card into a station card.
+  // Unrelated edits never turn a national card into a classic radar card.
   const zoom = editor.shadowRoot.getElementById('show_zoom');
   zoom.dispatchEvent({ type: 'change', target: zoom });
   assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
-  assert.equal(emitted.at(-1).radar_station, '71');
 
-  // A card that already uses station radar keeps its settings and shows the choice.
-  editor.setConfig(issueConfig({ station_product: 'IDR713' }));
-  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, true);
-  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">Experimental\. Shows BOM/);
-  const zoomAgain = editor.shadowRoot.getElementById('show_zoom');
-  zoomAgain.dispatchEvent({ type: 'change', target: zoomAgain });
-  assert.equal(emitted.at(-1).station_product, 'IDR713');
+  // Without the integration: one click, the radar nearest home, images from BOM's pages.
+  chooseRadioView(editor, 'station');
+  assert.equal(emitted.at(-1).station_product, 'IDR663');
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">BOM&apos;s classic picture of one radar at a fixed scale/);
+  assert.match(editor.shadowRoot.innerHTML, /id="station-source-help">Loaded from BOM&apos;s classic radar pages, which hold 45 minutes of frames/);
+  assert.match(editor.shadowRoot.innerHTML, /aria-describedby="radar-station-help station-source-help"/);
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /class="help-text editor-warning"/);
 
-  // Setting up the integration reveals the choice on a national card.
-  editor.setConfig(issueConfig());
-  assert.equal(editor.shadowRoot.getElementById('radar_view_station'), null);
+  // With the integration set up the same card says it uses it.
   editor.hass = stationEditorHass({}, async () => catalogueReply());
-  assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
-  assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, false);
+  assert.match(editor.shadowRoot.innerHTML, /id="station-source-help">Loaded through the BOM Radar Station integration, with loops up to two hours\.</);
+  assert.equal(emitted.at(-1).station_product, 'IDR663', 'the saved station is untouched');
 });
 
 test('editor picks a station and range: 128 km by default, keeping an explicit range where offered', () => {
@@ -5068,9 +5157,9 @@ test('two cards on one server show different stations and ranges, each with its 
     'bom_radar_station/IDR043/manifest', 'bom_radar_station/IDR073/manifest', 'bom_radar_station/IDR712/manifest',
   ]);
   for (const [card, label, productId, station] of [
-    [newcastle, 'Newcastle 128 km · station radar', 'IDR043', '4'],
-    [wyndham, 'Wyndham 128 km · station radar', 'IDR073', '7'],
-    [sydney, 'Sydney (Terrey Hills) 256 km · station radar', 'IDR712', '71'],
+    [newcastle, 'Newcastle 128 km · classic radar', 'IDR043', '4'],
+    [wyndham, 'Wyndham 128 km · classic radar', 'IDR073', '7'],
+    [sydney, 'Sydney (Terrey Hills) 256 km · classic radar', 'IDR712', '71'],
   ]) {
     assert.equal(card._committedSource, 'station');
     assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, new RegExp(`>${label.replace(/[()]/g, '\\$&')}<`));
@@ -5188,8 +5277,7 @@ function tileLayerIds(harness, from = 0) {
 
 test('a station card falls back to observed national radar, never its saved forecast layer, and keeps that preference', async () => {
   const harness = createHarness();
-  const api = createStationApi();
-  api.missing = true;
+  const api = withoutIntegration();
   const display = {
     layer: 'air_temperature', enabled_layers: ['air_temperature', 'reflectivity'],
     show_legend: true, show_weather_legend: true, show_layer_label: true, show_layer_switcher: true,
@@ -5199,7 +5287,7 @@ test('a station card falls back to observed national radar, never its saved fore
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(card._committedRadarLayerKey, 'reflectivity');
   assert.deepEqual([...tileLayerIds(harness)], [BOM_LAYERS.reflectivity.id], 'no temperature forecast tiles are requested');
-  assert.equal(radarStatus(card).textContent, 'Station integration not found · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
   assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Rain reflectivity</);
   assert.equal(card.shadowRoot.querySelector('.legend-card').dataset.layer, 'reflectivity');
   assert.equal(card._currentFrame, 8, 'observations open on the newest frame');
@@ -5852,7 +5940,7 @@ test('a station card plays 90 minutes by default and up to two hours, while the 
   setConnected(national, false);
 });
 
-test('editor moves the loop length with the radar view and offers the longer station loop', () => {
+test('editor moves the loop length with the radar view and offers the longer classic loop', () => {
   const harness = createHarness();
   const editor = new harness.Editor();
   const emitted = [];
@@ -5864,21 +5952,22 @@ test('editor moves the loop length with the radar view and offers the longer sta
   assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="9"/);
   assert.doesNotMatch(editor.shadowRoot.innerHTML, /frame-count-help/);
 
-  // A full national loop becomes the 90-minute station default.
+  // A full national loop is cleared, so classic radar plays its own default.
   chooseRadioView(editor, 'station');
-  assert.equal(emitted.at(-1).frame_count, 18);
-  assert.equal(frames().value, '18');
-  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24"/);
-  assert.match(editor.shadowRoot.innerHTML, /Station radar plays up to 24 frames, about two hours/);
+  assert.equal(Object.hasOwn(emitted.at(-1), 'frame_count'), false);
+  assert.equal(frames().value, '');
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="18"/);
+  assert.match(editor.shadowRoot.innerHTML, /Classic radar plays up to 24 frames, about two hours\. Left blank it plays 18, about 90 minutes/);
 
-  // The station loop can be set to its two-hour maximum.
+  // The classic loop can be set to its two-hour maximum.
   frames().value = '24';
   frames().dispatchEvent({ type: 'change', target: frames() });
   assert.equal(emitted.at(-1).frame_count, 24);
+  assert.equal(frames().value, '24');
 
-  // Back on the national map the loop fits BOM's nine frames.
+  // Back on the national map the loop returns to BOM's nine frames.
   chooseRadioView(editor, 'national');
-  assert.equal(emitted.at(-1).frame_count, 9);
+  assert.equal(Object.hasOwn(emitted.at(-1), 'frame_count'), false);
   assert.equal(frames().value, '9');
 
   // A deliberately short loop is kept in both directions.
@@ -5889,7 +5978,31 @@ test('editor moves the loop length with the radar view and offers the longer sta
   chooseRadioView(editor, 'national');
   assert.equal(emitted.at(-1).frame_count, 4);
 
-  // A station card saved without a frame count shows its 18-frame default.
+  // Without the integration the editor says how much BOM's pages hold.
+  editor.hass = issueHass();
   editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713' });
+  assert.equal(frames().value, '');
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="9"/);
+  assert.match(editor.shadowRoot.innerHTML, /BOM&apos;s classic radar pages hold 9 frames, 45 minutes\. With the BOM Radar Station integration, classic radar plays up to 24\./);
+  // A saved longer loop is shown as saved, and an unrelated edit keeps it.
+  editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713', frame_count: 18 });
   assert.equal(frames().value, '18');
+  const zoom = editor.shadowRoot.getElementById('show_zoom');
+  zoom.dispatchEvent({ type: 'change', target: zoom });
+  assert.equal(emitted.at(-1).frame_count, 18);
+});
+
+test('the classic radar title is optional, like the national map title', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  const card = await initializeStationCard(harness, api, stationConfig({ show_layer_label: false }));
+  assert.equal(card._committedSource, 'station');
+  assert.equal(card.shadowRoot.querySelector('.layer-badge'), null, 'BOM prints the station and range on the picture');
+  assert.equal(stationScene(card).getAttribute('aria-label'), 'Newcastle 128 km BOM classic radar imagery');
+  assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-station-label-inset'), false);
+
+  card.setConfig(stationConfig());
+  await flushLong(() => card._committedSource === 'station' && Boolean(card.shadowRoot.querySelector('.station-badge')));
+  assert.match(card.shadowRoot.querySelector('.station-badge').innerHTML, />Newcastle 128 km · classic radar</);
+  setConnected(card, false);
 });

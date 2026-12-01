@@ -103,6 +103,11 @@ export function getDefaultStationRange(radarId, publishing = null) {
   return ordered[0] ?? null;
 }
 
+/** Whether the BOM Radar Station integration is set up on this Home Assistant server. */
+export function isStationIntegrationLoaded(hass) {
+  return hass?.config?.components?.includes('bom_radar_station') === true;
+}
+
 export function getStationApiPath(product, resource) {
   return `/api/bom_radar_station/${product.id}/${resource}`;
 }
