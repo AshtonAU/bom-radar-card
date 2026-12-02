@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.17.1 - 2026-12-02
+
+### Changed
+
+- Classic radar cards fit their height to the card's width, so the square
+  picture fills the card with no empty space at the sides. Leave **Card height**
+  blank (or set `map_height: auto`) for this; a height you set is kept. In the
+  Home Assistant sections view the card takes the rows it needs.
+
 ## v1.17.0 - 2026-12-02
 
 ### Added

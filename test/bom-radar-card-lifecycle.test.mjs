@@ -336,12 +336,13 @@ function buildCardFragment(document, html) {
   const style = document.createElement('style');
   const card = document.createElement('ha-card');
   const content = document.createElement('div');
-  content.className = html.includes('card-content is-square') ? 'card-content is-square' : 'card-content';
+  // The card's real class list, as rendered.
+  content.className = html.match(/<div class="(card-content[^"]*)"/)?.[1] ?? 'card-content';
 
   const map = document.createElement('div');
   map.id = 'map';
   const heightMatch = html.match(/id="map" style="height: ([0-9]+)px"/);
-  map.style.height = `${heightMatch?.[1] ?? 300}px`;
+  if (heightMatch) map.style.height = `${heightMatch[1]}px`;
 
   const loading = document.createElement('div');
   loading.id = 'loading';
@@ -6005,4 +6006,68 @@ test('the classic radar title is optional, like the national map title', async (
   await flushLong(() => card._committedSource === 'station' && Boolean(card.shadowRoot.querySelector('.station-badge')));
   assert.match(card.shadowRoot.querySelector('.station-badge').innerHTML, />Newcastle 128 km · classic radar</);
   setConnected(card, false);
+});
+
+test('a classic radar card with no height fits its square picture to the card width', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  const config = stationConfig();
+  delete config.map_height;
+  const card = await initializeStationCard(harness, api, config);
+  const content = card.shadowRoot.querySelector('.card-content');
+  assert.ok(content.classList.contains('is-auto-height'));
+  assert.equal(card.shadowRoot.getElementById('map').style.height, undefined, 'no fixed height');
+  assert.deepEqual({ ...card.getGridOptions() }, { rows: 'auto', columns: 12, min_columns: 6, max_columns: 12 },
+    'the dashboard sizes the card to its content');
+  setConnected(card, false);
+
+  // `auto` in YAML means the same.
+  const auto = await initializeStationCard(createHarness(), createStationApi(), stationConfig({ map_height: 'auto' }));
+  assert.ok(auto.shadowRoot.querySelector('.card-content').classList.contains('is-auto-height'));
+  setConnected(auto, false);
+
+  // A height someone set is kept.
+  const fixed = await initializeStationCard(createHarness(), createStationApi(), stationConfig({ map_height: 420 }));
+  assert.ok(!fixed.shadowRoot.querySelector('.card-content').classList.contains('is-auto-height'));
+  assert.equal(fixed.shadowRoot.getElementById('map').style.height, '420px');
+  assert.equal(fixed.getGridOptions().rows, 7);
+  setConnected(fixed, false);
+
+  // The national map keeps its 300 px default.
+  const national = await initializeCard(createHarness(), { ...issueConfig(), map_height: undefined });
+  assert.ok(!national.shadowRoot.querySelector('.card-content').classList.contains('is-auto-height'));
+  assert.equal(national.shadowRoot.getElementById('map').style.height, '300px');
+  setConnected(national, false);
+});
+
+test('editor fits classic radar to the card by default and keeps a height someone sets', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  const emitted = [];
+  editor.addEventListener('config-changed', (event) => { emitted.push(event.detail.config); editor.setConfig(event.detail.config); });
+  editor.hass = issueHass();
+  editor.setConfig({ ...issueConfig(), map_height: 300 });
+  const height = () => editor.shadowRoot.getElementById('map_height');
+  assert.equal(height().value, '300');
+
+  // Switching to classic radar clears the national height so the picture fits.
+  chooseRadioView(editor, 'station');
+  assert.equal(Object.hasOwn(emitted.at(-1), 'map_height'), false);
+  assert.equal(height().value, '');
+  assert.match(editor.shadowRoot.innerHTML, /placeholder="Fits the radar" aria-describedby="map-height-help"/);
+  assert.match(editor.shadowRoot.innerHTML, /id="map-height-help">Leave blank to fit the radar picture to the card&apos;s width\.</);
+
+  // A height typed in is kept, and clearing it fits the picture again.
+  height().value = '500';
+  height().dispatchEvent({ type: 'change', target: height() });
+  assert.equal(emitted.at(-1).map_height, 500);
+  height().value = '';
+  height().dispatchEvent({ type: 'change', target: height() });
+  assert.equal(Object.hasOwn(emitted.at(-1), 'map_height'), false);
+
+  // Back on the national map the card returns to its 300 px default.
+  chooseRadioView(editor, 'national');
+  assert.equal(Object.hasOwn(emitted.at(-1), 'map_height'), false);
+  assert.equal(height().value, '300');
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /map-height-help/);
 });
