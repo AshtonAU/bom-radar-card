@@ -10,14 +10,14 @@ Native Australian Bureau of Meteorology radar and weather layers for Home Assist
 [![CI](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml/badge.svg)](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Current release: v1.16.0**
+**Current release: v1.17.0**
 
 </div>
 
 BOM Radar Card is a modern replacement for older Home Assistant radar cards that depended on the discontinued `api.weather.bom.gov.au` stack. It uses BOM's current public WMTS and MapServer services, with an interactive Leaflet map, animation, forecast layers, optional lightning, and a visual editor.
 
 > [!NOTE]
-> **v1.16.0 keeps radar steady through refreshes and adds a radar picker, longer forecast playback and 12-hour time.** Choose **Map → Centre on a radar**, or **Playback → Forecast frames** to play up to five days of 3-hourly forecasts. Existing cards keep their current behaviour. See the [changelog](CHANGELOG.md) for details.
+> **v1.17.0 adds Classic radar: BOM's single-radar picture, with its own terrain, range rings and place names, and no extra setup.** Choose **Map → Radar view → Classic radar** and pick a station and range. Existing cards keep their current behaviour. See the [changelog](CHANGELOG.md) for details.
 
 ## At a glance
 
@@ -120,7 +120,7 @@ not need conversion.
 | `center_longitude` | number | HA longitude | Map center longitude. |
 | `radar_station` | string or number | none | BOM radar ID to use as the starting and recenter location on the national map. Choose a site under **Map → Radar view → National map**. Takes precedence over custom centre coordinates; the home marker stays independent. A retired or unknown ID opens at the custom centre or home location instead, and the editor explains why. |
 | `show_range_rings` | boolean | `false` | Distance rings around the selected `radar_station`, visible at zoom 6 and above on rain rate, reflectivity and estimated rain 1 hr. |
-| `station_product` | string | none | Show a BOM radar's own fixed rain product instead of the national mosaic, for example `IDR043` (Newcastle 128 km) or `IDR713` (Sydney 128 km). Choose it under **Map → Radar view → Station radar**. Any of BOM's standard 64, 128, 256 or 512 km products that the radar offers. Requires the optional [BOM Radar Station integration](companion/README.md). Falls back to the labelled national mosaic when station imagery is unavailable. |
+| `station_product` | string | none | Show a BOM radar's own fixed rain product instead of the national mosaic, for example `IDR043` (Newcastle 128 km) or `IDR713` (Sydney 128 km). Choose it under **Map → Radar view → Classic radar**. Any of BOM's standard 64, 128, 256 or 512 km products that the radar offers. No extra setup needed; the optional [BOM Radar Station integration](companion/README.md) plays the full loop as soon as the card opens. Falls back to the labelled national mosaic when the imagery is unavailable. |
 | `zoom_level` | number | `7` | Display zoom from 3–8, or 3–10 with `allow_overzoom`. |
 | `map_height` | number | `300` | Map height in pixels. YAML values are capped at 4096 px. |
 | `allow_overzoom` | boolean | `false` | Scale BOM's native z8 radar tiles up to display zoom 10. |
@@ -137,7 +137,7 @@ not need conversion.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `frame_count` | number | `9` | Maximum animation frames, clamped to 1–9. Some daily products provide fewer. Station radar cards default to `18` (about 90 minutes) and accept up to `24` (about two hours). |
+| `frame_count` | number | `9` | Maximum animation frames, clamped to 1–9. Some daily products provide fewer. Classic radar cards default to `18` (about 90 minutes) and accept up to `24` (about two hours). |
 | `forecast_step_hours` | number | `3` | Hours between frames on 3-hourly forecast layers: `3`, `6`, `12` or `24`. With nine frames that plays the next day, 2 days, 4 days or 5 days of the forecast; the editor shows what your settings play. Set under **Playback → Forecast frames**. Wave and UV forecasts cover fewer days, so their longer spacings show fewer frames. Radar and daily layers always show every frame. |
 | `startup_playback` | string | `loop` | Playback on a fresh card load: `loop`, `once`, or `paused`. Set under **Playback → When the card opens**. `once` plays from the first frame to the final frame and pauses; `paused` starts on the latest radar observation (the first frame for forecast layers). Pressing Play starts continuous playback in either mode. |
 | `frame_delay` | number | `500` | Delay between frames in milliseconds; minimum 100 ms. |
@@ -226,7 +226,7 @@ The site list is bundled from BOM's [public radar-site layer](https://api.bom.go
 are not in that layer (Melbourne Broadmeadows, Darwin Airport, Perth Airport,
 Hobart Airport and Norfolk Island). These options add no runtime API calls.
 
-**Station radar imagery (experimental)**
+**Classic radar (experimental)**
 
 ```yaml
 type: custom:bom-radar-card
@@ -234,21 +234,24 @@ station_product: IDR043 # Newcastle 128 km
 map_height: 560
 ```
 
-This is an experimental, opt-in view; cards that do not use it are unaffected.
-Once the BOM Radar Station integration is set up, the editor shows a **Radar
-view** choice under **Map**: choose **Station radar**, search for a station, and
-pick a range. Without the integration the choice is not shown, and
-`station_product` can still be set in YAML. The card shows that radar's own BOM product: the square 512 × 512 image
-at its native aspect ratio, with BOM's range rings and place names, and playback
-by the frames' issued times. The same view appears every time; the card's zoom,
-pan and layer controls are hidden while it is shown. Each card chooses its own
-station and range.
+Classic radar is the single-radar picture from BOM's classic radar pages. Under
+**Map → Radar view**, choose **Classic radar**, search for a station and pick a
+range. The card shows that radar's own BOM picture at its native square shape,
+with BOM's terrain, range rings and place names, and plays it by the frames'
+issued times. Zoom, pan and layer controls are hidden while it shows. Each card
+chooses its own station and range.
 
-Station radar plays a longer loop than the national map. BOM keeps between 90
-minutes and about two hours of five-minute station frames, against 45 minutes
-for the national products, so a station card plays 18 frames by default and up
-to 24 with `frame_count: 24`. If it falls back to the national map it plays
-that map's nine frames.
+It needs no extra setup. The loop starts with the newest 45 minutes and grows
+while the dashboard stays open: to 90 minutes by default, or two hours with
+`frame_count: 24`.
+
+For the full loop as soon as the card opens, add the optional
+[BOM Radar Station integration](companion/README.md). The card uses it
+automatically once it is set up.
+
+**Controls and appearance → Weather layer title** adds a title such as
+**Newcastle 128 km · classic radar**. It sits beside the picture where there is
+room and above it otherwise, never over it.
 
 Product IDs are `IDR`, the two- or three-digit radar number, then the range:
 `1` = 512 km, `2` = 256 km, `3` = 128 km, `4` = 64 km (for example `IDR712`
@@ -257,20 +260,16 @@ is Sydney 256 km and `IDR1063` is Townsville 128 km). New selections default to
 also have 64 km. The editor offers only the ranges BOM defines for that radar
 and, with the integration installed, marks any BOM is not publishing right now.
 
-Station imagery needs the optional [BOM Radar Station integration](companion/README.md),
-set up once on your Home Assistant server. It fetches only the products your
-cards show, from BOM's anonymous FTP service, which browsers cannot reach
-directly. If station imagery is missing or more than 15 minutes old, the card
-keeps the last station frame while it prepares the national mosaic, then shows
-the mosaic centred on that radar with a label such as **Newcastle 128 km
-unavailable · national mosaic** or **Station integration not found · national
-mosaic**. It returns to station imagery once a fresh station frame loads. Your
-saved station and range are kept through outages.
+If classic imagery is missing or more than 15 minutes old, the card keeps the
+last frame while it prepares the national mosaic, then shows the mosaic centred
+on that radar with a label such as **Newcastle 128 km unavailable · national
+mosaic**. It returns to classic radar once a fresh frame loads. Your saved
+station and range are kept through outages.
 
 The fallback is always BOM's observed national radar: reflectivity, or rain
 rate if that is the card's saved layer. A forecast or other layer saved for the
-national map is kept for when you switch back to it. Station cards have no
-layer picker. If station imagery is not ready within about 8 seconds of the
+national map is kept for when you switch back to it. Classic radar cards have no
+layer picker. If the imagery is not ready within about 8 seconds of the
 card opening, the card starts with the mosaic labelled **Waiting for Newcastle
 128 km · national mosaic** and switches over once a fresh frame loads. With
 **Play once**, the card waits for the whole station sequence before playing
@@ -708,7 +707,7 @@ Both clear automatically after the next successful five-minute refresh.
 
 `frame_count` is capped at nine. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter. Wave and UV forecasts spaced 12 or 24 hours apart also show fewer frames, because BOM forecasts them only three to four days ahead.
 
-BOM's national radar layers hold 45 minutes of observations (nine five-minute frames), so the national radar loop cannot be made longer. Station radar plays up to two hours.
+BOM's national radar layers hold 45 minutes of observations (nine five-minute frames), so the national radar loop cannot be made longer. Classic radar plays up to two hours.
 
 ### The map is blank outside Australia
 

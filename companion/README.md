@@ -1,20 +1,19 @@
 # BOM Radar Station integration
 
-An optional, experimental Home Assistant integration that lets [BOM Radar Card](../README.md)
-show a BOM radar's own fixed rain product: the square 512 × 512 image BOM
-publishes for each radar at 512, 256, 128 and, for most radars, 64 km range.
+An optional Home Assistant integration that gives [BOM Radar Card](../README.md)'s
+**Classic radar** view its full loop as soon as the card opens: up to two hours
+of a radar's own BOM picture, at 512, 256, 128 and, for most radars, 64 km.
 
-Set it up once per Home Assistant server. Each dashboard card then chooses its
-own station and range under **Map → Radar view → Station radar**; that choice
-appears in the card editor once this integration is set up. The card's default
-national mosaic does not need this integration.
+Classic radar works without it. On its own, the card's loop starts at 45
+minutes and grows while the dashboard stays open. With the integration, set up
+once per Home Assistant server, every dashboard and device gets the full loop
+straight away, and the card switches to it automatically. The national map does
+not use it.
 
-## Why a companion integration
+## How it works
 
-BOM distributes station images through its anonymous FTP service. Browsers
-cannot use FTP, and BOM's website rejects automated requests for these images
-and directs clients to FTP. The integration therefore fetches products on your
-Home Assistant server and serves them to your dashboards through Home
+The integration fetches the radar pictures from BOM's anonymous FTP service on
+your Home Assistant server and serves them to your dashboards through Home
 Assistant's own authenticated API, so they work wherever your dashboard does.
 
 - **Only what is on screen.** Nothing is downloaded until a card asks for a
@@ -95,24 +94,25 @@ data ports).
 
 ### 4. Choose a station on your card
 
-Refresh the dashboard page, then edit the card. Under **Map**, a **Radar view**
-choice now appears: choose **Station radar**, search for a station and pick a
-range. In YAML, set for example:
+Refresh the dashboard page, then edit the card. Under **Map → Radar view**,
+choose **Classic radar**, search for a station and pick a range. Cards already
+showing classic radar switch to the integration by themselves. In YAML, set for
+example:
 
 ```yaml
 type: custom:bom-radar-card
 station_product: IDR043 # Newcastle 128 km
 ```
 
-The badge at the top left reads, for example, **Newcastle 128 km · station
-radar** once station imagery is showing.
+The card editor then reads **Loaded through the BOM Radar Station
+integration** under the station, and the loop grows to 90 minutes.
 
 ### Updating and removing
 
 To update, repeat step 1 with the newer release and restart. To remove it,
 delete the integration under **Settings → Devices & services**, delete the
-`custom_components/bom_radar_station` folder and restart. Cards set to a
-station then show the national map and say so.
+`custom_components/bom_radar_station` folder and restart. Classic radar cards
+then go back to loading 45 minutes of frames from BOM's classic radar pages.
 
 ### Upgrading from 0.1
 

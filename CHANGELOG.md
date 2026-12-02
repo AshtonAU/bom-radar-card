@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.17.0 - 2026-12-02
+
+### Added
+
+- **Classic radar** (**Map → Radar view → Classic radar**): BOM's single-radar
+  picture, with its own terrain, range rings and place names, at 64, 128, 256
+  or 512 km. It needs no extra setup. The loop starts at 45 minutes and grows
+  while the dashboard stays open, to 90 minutes by default or two hours with
+  `frame_count: 24`. This replaces the experimental "Station radar" of v1.16.0,
+  which needed the BOM Radar Station integration.
+- With the optional BOM Radar Station integration, classic radar plays its full
+  loop as soon as the card opens. The card uses it automatically.
+
+### Changed
+
+- The classic radar title (**Newcastle 128 km · classic radar**) follows
+  **Controls and appearance → Weather layer title** and is off by default. When
+  shown, it sits beside or above the picture, never over it.
+- The classic radar surround follows the dashboard theme.
+- Shorter help text throughout the card settings.
+
 ## v1.16.0 - 2026-11-29
 
 ### Added
