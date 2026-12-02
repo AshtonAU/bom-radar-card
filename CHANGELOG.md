@@ -4,29 +4,22 @@
 
 ### Added
 
-- **Classic radar** for everyone (**Map → Radar view → Classic radar**): BOM's
-  single-radar picture from its classic radar pages, with its terrain, range
-  rings and place names, at 64, 128, 256 or 512 km. It now works with no extra
-  setup: the card loads the images straight from BOM's classic radar pages,
-  which hold 45 minutes of frames. It asks for each frame once, loads nothing
-  while the dashboard is hidden, and does not send your dashboard's address.
-  This was the experimental "Station radar" of v1.16.0, which needed the BOM
-  Radar Station integration and was hidden without it.
-- The BOM Radar Station integration is now an optional upgrade: with it set up,
-  classic radar uses BOM's FTP service and plays up to two hours. The card
-  switches to it automatically, and falls back to BOM's classic radar pages if
-  the integration cannot supply a station.
+- **Classic radar** (**Map → Radar view → Classic radar**): BOM's single-radar
+  picture, with its own terrain, range rings and place names, at 64, 128, 256
+  or 512 km. It needs no extra setup. The loop starts at 45 minutes and grows
+  while the dashboard stays open, to 90 minutes by default or two hours with
+  `frame_count: 24`. This replaces the experimental "Station radar" of v1.16.0,
+  which needed the BOM Radar Station integration.
+- With the optional BOM Radar Station integration, classic radar plays its full
+  loop as soon as the card opens. The card uses it automatically.
 
 ### Changed
 
 - The classic radar title (**Newcastle 128 km · classic radar**) follows
-  **Controls and appearance → Weather layer title**, as the national map's
-  title does, and is off by default. BOM prints the station, range and time on
-  the picture. When shown, the title sits beside or above the picture, never
-  over it.
+  **Controls and appearance → Weather layer title** and is off by default. When
+  shown, it sits beside or above the picture, never over it.
 - The classic radar surround follows the dashboard theme.
-- A classic radar card with no `frame_count` plays as much as its source has;
-  the editor clears a full national loop when you switch to classic radar.
+- Shorter help text throughout the card settings.
 
 ## v1.16.0 - 2026-11-29
 
