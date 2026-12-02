@@ -11,6 +11,10 @@
  * one is retried a couple of times at most, and searching for a station that
  * is not publishing backs off. The checks load the real frame images, which
  * the browser caches, so showing a frame afterwards costs no second request.
+ *
+ * BOM's pages hold 45 minutes of frames. Frames found earlier are remembered
+ * for up to two hours, and the browser still has their images, so the loop
+ * grows for as long as the dashboard stays open.
  */
 
 import { STATION_IMAGE_LAYERS_ABOVE, STATION_IMAGE_LAYERS_BELOW } from './station-products.js';
@@ -18,10 +22,16 @@ import { STATION_IMAGE_LAYERS_ABOVE, STATION_IMAGE_LAYERS_BELOW } from './statio
 export const DIRECT_STATION_BASE_URL = 'https://reg.bom.gov.au';
 // BOM's pages keep the newest 45 minutes of frames (its FTP feed keeps more).
 export const DIRECT_STATION_MAX_FRAMES = 9;
+// Frames already found are kept this long: two hours of five-minute frames.
+export const DIRECT_STATION_KEPT_FRAMES = 24;
 
 const MINUTE_MS = 60_000;
 const FRAME_STEP_MS = 5 * MINUTE_MS;
 const WINDOW_MS = (DIRECT_STATION_MAX_FRAMES - 1) * FRAME_STEP_MS;
+const KEPT_MS = (DIRECT_STATION_KEPT_FRAMES - 1) * FRAME_STEP_MS;
+// A break longer than this ends the loop: older frames belong to an earlier
+// session (or an outage) and playing across the break would mislead.
+const MAX_GAP_MS = 2 * FRAME_STEP_MS;
 // A frame appears on BOM's pages up to about a minute after its issue time.
 const PUBLICATION_LAG_MS = 45_000;
 // Minute-of-hour patterns (minute % 5) nearly every station product uses.
@@ -196,7 +206,7 @@ export function createDirectFrameFinder({
   }
 
   async function update(productId, state) {
-    const cutoff = now() - WINDOW_MS - FRAME_STEP_MS - PUBLICATION_LAG_MS;
+    const cutoff = now() - KEPT_MS - FRAME_STEP_MS - PUBLICATION_LAG_MS;
     for (const time of [...state.slots.keys()]) if (time < cutoff) state.slots.delete(time);
 
     if (newestFound(state) === -Infinity) await search(productId, state);
@@ -218,10 +228,17 @@ export function createDirectFrameFinder({
     }
     await runLimited(older, PROBE_CONCURRENCY);
 
-    return [...state.slots]
-      .filter(([time, slot]) => slot.found && time >= newest - WINDOW_MS)
+    // The loop is the unbroken run of found frames ending at the newest.
+    const found = [...state.slots]
+      .filter(([time, slot]) => slot.found && time >= newest - KEPT_MS)
       .map(([time]) => time)
-      .sort((a, b) => a - b);
+      .sort((a, b) => b - a);
+    const loop = [];
+    for (const time of found) {
+      if (loop.length && loop.at(-1) - time > MAX_GAP_MS) break;
+      loop.push(time);
+    }
+    return loop.reverse();
   }
 
   return {
@@ -232,6 +249,10 @@ export function createDirectFrameFinder({
         state.running = update(productId, state).finally(() => { state.running = null; });
       }
       return state.running;
+    },
+    // A remembered frame whose image no longer loads leaves the loop for good.
+    forget(productId, timeMs) {
+      getState(productId).slots.set(timeMs, { found: false, tries: MISSING_RETRY_MS.length + 1, at: now() });
     },
   };
 }
@@ -255,6 +276,18 @@ export async function getDirectStationManifest(product, { finder, now = () => Da
       time: new Date(time).toISOString().replace('.000Z', 'Z'),
     })),
   };
+}
+
+/**
+ * Report a classic radar frame that failed to load. One that BOM's pages no
+ * longer hold was being shown from the browser's copy, which is gone: it is
+ * dropped from the loop. A newer frame is left to be requested again.
+ */
+export function reportDirectFrameFailure(productId, frameTimeIso, { finder, now = () => Date.now() } = {}) {
+  const time = Date.parse(frameTimeIso);
+  if (!Number.isFinite(time) || now() - time <= WINDOW_MS + FRAME_STEP_MS) return false;
+  (finder ?? sharedFinder)?.forget(productId, time);
+  return true;
 }
 
 export function clearDirectStationFrames() {

@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   createDirectFrameFinder,
+  reportDirectFrameFailure,
   getDirectFrameId,
   getDirectFrameUrl,
   getDirectLayerUrl,
@@ -69,9 +70,61 @@ test('finds the newest 45 minutes of frames with few requests and none repeated'
   site.now = at('2026-12-01T23:30:10Z');
   const next = await finder.find('IDR043');
   assert.equal(ids(next).at(-1), '202612012329');
-  assert.equal(next.length, 9, 'the loop stays at 45 minutes');
-  assert.equal(ids(next)[0], '202612012249');
+  assert.equal(next.length, 10, 'the frame BOM has dropped is still in the loop');
+  assert.equal(ids(next)[0], '202612012244');
   assert.equal(site.requests.length, 10);
+});
+
+test('the loop grows to two hours while the card keeps watching, then stays there', async () => {
+  const site = createSite();
+  site.publish('IDR043', '2026-12-01T22:44:00Z', 9); // 22:44 to 23:24
+  site.now = at('2026-12-01T23:26:00Z');
+  const finder = site.finder();
+  assert.equal((await finder.find('IDR043')).length, 9);
+
+  // BOM issues a frame every five minutes and drops the oldest from its pages.
+  let frames;
+  for (let step = 1; step <= 30; step += 1) {
+    const issued = at('2026-12-01T23:24:00Z') + step * 5 * MINUTE;
+    site.frames.add(`IDR043.${getDirectFrameId(issued)}`);
+    site.frames.delete(`IDR043.${getDirectFrameId(issued - 45 * MINUTE)}`);
+    site.now = issued + 2 * MINUTE;
+    frames = await finder.find('IDR043');
+    assert.equal(frames.length, Math.min(24, 9 + step), `after ${step * 5} more minutes`);
+  }
+  assert.equal(frames.length, 24);
+  assert.equal((frames.at(-1) - frames[0]) / MINUTE, 115, 'two hours of five-minute frames');
+  assert.equal(site.requests.length, 9 + 30, 'one request for each frame ever shown');
+
+  // A kept frame whose image is no longer available leaves the loop.
+  const report = (time) => reportDirectFrameFailure('IDR043', new Date(time).toISOString(), { finder, now: () => site.now });
+  assert.equal(report(frames[10]), true);
+  let after = await finder.find('IDR043');
+  assert.equal(after.length, 23);
+  assert.ok(!after.includes(frames[10]));
+  // Two in a row break the loop there: what came before is left out.
+  assert.equal(report(frames[9]), true);
+  after = await finder.find('IDR043');
+  assert.equal(after[0], frames[11]);
+  assert.equal(after.length, 13);
+  // A recent frame that failed is not forgotten: BOM still has it.
+  assert.equal(report(frames.at(-1)), false);
+  assert.equal((await finder.find('IDR043')).length, 13);
+});
+
+test('frames from before a long break are not joined to the current loop', async () => {
+  const site = createSite();
+  site.publish('IDR043', '2026-12-01T22:44:00Z', 9); // to 23:24
+  site.now = at('2026-12-01T23:26:00Z');
+  const finder = site.finder();
+  await finder.find('IDR043');
+  // The dashboard is hidden for an hour; BOM's pages now hold 23:44 to 00:24.
+  site.frames.clear();
+  site.publish('IDR043', '2026-12-01T23:44:00Z', 9);
+  site.now = at('2026-12-02T00:26:00Z');
+  const frames = await finder.find('IDR043');
+  assert.deepEqual([ids(frames)[0], ids(frames).at(-1)], ['202612012344', '202612020024']);
+  assert.equal(frames.length, 9, 'the hour-old frames are left out rather than played across the gap');
 });
 
 test('finds stations on the other minute pattern and on uncommon ones', async () => {
@@ -120,7 +173,7 @@ test('a station that skips a scan keeps its real frames and moves on', async () 
   const frames = await finder.find('IDR043');
   assert.equal(ids(frames).at(-1), '202612012334');
   assert.ok(!ids(frames).includes('202612012329'));
-  assert.equal(frames.length, 8, 'the loop holds the frames that exist in the last 45 minutes');
+  assert.equal(frames.length, 10, 'the loop keeps every frame that exists, across the one skipped scan');
 });
 
 test('a station that is not publishing is searched for with growing gaps', async () => {
