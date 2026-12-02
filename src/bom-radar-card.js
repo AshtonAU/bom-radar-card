@@ -85,6 +85,7 @@ import {
   getDirectLayerUrl,
   getDirectStationManifest,
   loadDirectStationImage,
+  reportDirectFrameFailure,
 } from './station-direct.js';
 import { searchRadarStations } from './station-search.js';
 import {
@@ -153,7 +154,7 @@ const FORECAST_STEP_OPTIONS = [
 // What the chosen spacing plays for a layer, for the editor's help text.
 function describeForecastSpan(layerConfig, frameCount, forecastStepHours) {
   if (!supportsForecastStep(layerConfig)) {
-    return 'Applies to 3-hourly forecast layers such as rain chance, wind and temperature. Radar and daily layers always show every frame.';
+    return 'Applies to 3-hourly forecast layers, such as rain chance, wind and temperature.';
   }
   const frames = generateFallbackTimestamps(
     layerConfig, frameCount, new Date(), getForecastFrameStride(layerConfig, forecastStepHours),
@@ -161,10 +162,8 @@ function describeForecastSpan(layerConfig, frameCount, forecastStepHours) {
   const hours = (frames - 1) * forecastStepHours;
   const span = hours < 48 ? `${hours} hours` : `${Number((hours / 24).toFixed(1))} days`;
   if (frames < 2) return 'One frame shows the start of this forecast.';
-  const reach = `${frames} frames play the next ${span} of this forecast.`;
-  return frames < frameCount
-    ? `${reach} BOM forecasts this layer fewer days ahead, so it has fewer frames at this spacing.`
-    : `${reach} Space frames further apart to play more days.`;
+  const reach = `${frames} frames play the next ${span}.`;
+  return frames < frameCount ? `${reach} BOM forecasts this layer fewer days ahead.` : reach;
 }
 const normalizeStartupPlayback = (value) => STARTUP_PLAYBACK_OPTIONS.some(([mode]) => mode === value) ? value : 'loop';
 const SUN_ENTITY_ID = 'sun.sun';
@@ -3000,7 +2999,8 @@ class BomRadarCard extends HTMLElement {
     image.alt = '';
     image.style.opacity = '0';
     this._stationScene.frames.appendChild(image);
-    const loader = this._stationScene.source === 'direct'
+    const direct = this._stationScene.source === 'direct';
+    const loader = direct
       ? loadDirectStationImage(getDirectFrameUrl(product.id, frame.id), image, product.size, product.size, STATION_IMAGE_TIMEOUT_MS)
       : loadStationImage(this._hass, getStationApiPath(product, `frames/${frame.id}.png`), image, product.size);
     let state = FRAME_PENDING;
@@ -3022,6 +3022,8 @@ class BomRadarCard extends HTMLElement {
       onFrameStateChange(layer);
     }, () => {
       state = FRAME_FAILED;
+      // An older frame kept from earlier in this session is gone for good.
+      if (direct) reportDirectFrameFailure(product.id, frame.time);
       onFrameStateChange(layer);
     });
     return layer;
@@ -3879,7 +3881,7 @@ class BomRadarCardEditor extends HTMLElement {
                 return `<optgroup label="${groupName}">${options}</optgroup>`;
               }).join('')}
             </select>
-            ${rainfallForecastSelected ? '<div class="help-text" id="forecast-rain-help">Forecast rainfall amounts marked 50%, 25% or 10% show the chance of exceeding that amount. Chance of rain layers show whether rain is likely.</div>' : ''}
+            ${rainfallForecastSelected ? '<div class="help-text" id="forecast-rain-help">Layers marked 50%, 25% or 10% show the rainfall with that chance of being exceeded.</div>' : ''}
           </div>
           <div class="row-inline">
             <div class="row">
@@ -3918,7 +3920,7 @@ class BomRadarCardEditor extends HTMLElement {
           <div class="row" ${basemapProvider === 'bom' ? 'hidden' : ''}>
             <label for="basemap_api_key">${BASEMAP_PROVIDER_NAMES[basemapProvider]} API key</label>
             <input type="password" id="basemap_api_key" value="${escapeHtml(basemapApiKey || '')}" autocomplete="off" aria-describedby="provider-key-help" ${basemapProvider === 'bom' ? 'disabled' : ''}>
-            <div class="help-text" id="provider-key-help">Use a key from your selected provider. Changing providers clears the saved key. <a href="https://github.com/AshtonAU/bom-radar-card#getting-basemap-provider-keys" target="_blank" rel="noreferrer">How to get a key</a>.</div>
+            <div class="help-text" id="provider-key-help">Changing providers clears the saved key. <a href="https://github.com/AshtonAU/bom-radar-card#getting-basemap-provider-keys" target="_blank" rel="noreferrer">How to get a key</a>.</div>
           </div>
           <details class="map-details" data-section="references" ${this._openSections.has('references') ? 'open' : ''}>
             <summary id="reference-overlays-title">Boundaries and landmarks</summary>
@@ -3929,7 +3931,6 @@ class BomRadarCardEditor extends HTMLElement {
                 this._toggle(`bom_reference_layer__${key}`, layer.name, bomReferenceLayerKeys.includes(key))
               ).join('')}
             </div>
-            <div class="help-text">Add boundaries and landmarks above the weather layer.</div>
           </details>
           <div class="row-inline">
             <div class="row">
@@ -3944,7 +3945,7 @@ class BomRadarCardEditor extends HTMLElement {
           ${this._toggle('allow_overzoom', 'Closer zoom · experimental', cfg.allow_overzoom === true, 'overzoom-help')}
           <div class="help-text" id="overzoom-help">Allow zoom levels up to 10. This enlarges the map without adding weather detail.</div>
           ${this._toggle('lock_map', 'Lock map position', cfg.lock_map === true, 'lock-map-help')}
-          <div class="help-text" id="lock-map-help">Keep the map at its starting centre and let swipes scroll the dashboard. Map gestures are disabled; zoom buttons still work.</div>
+          <div class="help-text" id="lock-map-help">Swipes scroll the dashboard instead of the map. Zoom buttons still work.</div>
           </div>
         </details>
 
@@ -3958,14 +3959,14 @@ class BomRadarCardEditor extends HTMLElement {
                 `<option value="${value}" ${normalizeStartupPlayback(cfg.startup_playback) === value ? 'selected' : ''}>${label}</option>`
               ).join('')}
             </select>
-            <div class="help-text" id="startup-playback-help">Play once pauses on the final frame. Start paused shows the latest observation or first forecast frame. Data still refreshes while paused; pressing Play starts continuous playback.</div>
+            <div class="help-text" id="startup-playback-help">Data keeps refreshing while paused. Pressing Play starts the loop.</div>
           </div>
           <div class="row">
             <label for="frame_count">Frames per loop</label>
-            ${stationFrames ? `<input type="number" id="frame_count" min="1" max="${MAX_STATION_FRAMES}" aria-describedby="frame-count-help" placeholder="${stationIntegration ? DEFAULT_STATION_FRAMES : DIRECT_STATION_MAX_FRAMES}" value="${escapeHtml(stationFrameCount)}">
+            ${stationFrames ? `<input type="number" id="frame_count" min="1" max="${MAX_STATION_FRAMES}" aria-describedby="frame-count-help" placeholder="${DEFAULT_STATION_FRAMES}" value="${escapeHtml(stationFrameCount)}">
             <div class="help-text" id="frame-count-help">${stationIntegration
-              ? `Classic radar plays up to ${MAX_STATION_FRAMES} frames, about two hours. Left blank it plays ${DEFAULT_STATION_FRAMES}, about 90 minutes, which BOM always has.`
-              : `BOM&apos;s classic radar pages hold ${DIRECT_STATION_MAX_FRAMES} frames, 45 minutes. With the BOM Radar Station integration, classic radar plays up to ${MAX_STATION_FRAMES}.`}</div>`
+              ? `Blank plays ${DEFAULT_STATION_FRAMES} frames, about 90 minutes. The most is ${MAX_STATION_FRAMES}, about two hours.`
+              : `Starts at ${DIRECT_STATION_MAX_FRAMES} frames and grows while the dashboard stays open. Blank grows to ${DEFAULT_STATION_FRAMES}, about 90 minutes; the most is ${MAX_STATION_FRAMES}.`}</div>`
               : `<input type="number" id="frame_count" min="1" max="${MAX_MOSAIC_FRAMES}" value="${escapeHtml(frameCount)}">`}
           </div>
           <div class="row">
@@ -4002,32 +4003,31 @@ class BomRadarCardEditor extends HTMLElement {
                 `<option value="${value}" ${normalizeUiTheme(cfg.ui_theme) === value ? 'selected' : ''}>${label}</option>`
               ).join('')}
             </select>
-            <div class="help-text" id="ui-theme-help">Choose Light or Dark to use neutral colours for card controls and panels. Map style is set separately.</div>
+            <div class="help-text" id="ui-theme-help">Light and Dark use neutral colours for the controls. Map style is set under Map.</div>
           </div>
           ${this._toggle('show_marker', 'Home marker', cfg.show_marker !== false)}
           ${this._toggle('show_zoom', 'Zoom controls', cfg.show_zoom !== false)}
           ${this._toggle('show_recenter', 'Re-centre button', cfg.show_recenter !== false)}
           ${this._toggle('show_layer_switcher', 'Layer picker', cfg.show_layer_switcher !== false)}
           ${this._toggle('auto_hide_controls', 'Auto-hide controls', cfg.auto_hide_controls === true, 'auto-hide-controls-help')}
-          <div class="help-text" id="auto-hide-controls-help">After 10 seconds of inactivity, show only the map and top colour strip. The toolbar, playback, timestamps, layer title and map credits fade out. Move the pointer or tap once to bring them back.</div>
+          <div class="help-text" id="auto-hide-controls-help">After 10 idle seconds only the map and colour strip stay. Tap or move the pointer to bring the controls back.</div>
           ${this._toggle('show_playback', 'Playback controls', cfg.show_playback !== false)}
           ${this._toggle('show_legend', 'Radar colour strip', cfg.show_legend !== false)}
           ${this._toggle('show_weather_legend', 'Other weather colour strips', cfg.show_weather_legend === true, 'weather-strips-help')}
           ${this._toggle('show_legend_button', 'Colour key button', cfg.show_legend_button !== false)}
-          <div class="help-text" id="weather-strips-help">The thin strip shows the active layer&apos;s colours. Tap it or the colour key button for values and units. Direction-only layers have no strip.</div>
+          <div class="help-text" id="weather-strips-help">Tap the strip or the colour key button for values and units.</div>
           ${radarCoverageAvailable
             ? this._toggle('show_radar_coverage', 'Shade areas outside radar coverage', cfg.show_radar_coverage === true)
             : ''}
           ${this._toggle('square_style', 'Square corners', cfg.square_style === true)}
           ${this._toggle('show_layer_label', 'Weather layer title', cfg.show_layer_label === true)}
           ${this._toggle('show_attribution', 'Map credits', cfg.show_attribution !== false, 'attribution-help')}
-          <div class="help-text" id="attribution-help">Keep credits visible to acknowledge the map and weather providers. CARTO requires them.</div>
+          <div class="help-text" id="attribution-help">Map providers ask for credit. CARTO requires it.</div>
           ${this._toggle('use_custom_accent_color', 'Custom accent colour', Boolean(cfg.accent_color))}
           ${cfg.accent_color ? `
             <div class="row">
               <label for="accent_color">Controls accent</label>
-              <input type="color" id="accent_color" aria-describedby="accent-help" value="${escapeHtml(cfg.accent_color || DEFAULT_UI_ACCENT_COLOR)}">
-              <div class="help-text" id="accent-help">Leave custom colour off to use the selected controls theme.</div>
+              <input type="color" id="accent_color" value="${escapeHtml(cfg.accent_color || DEFAULT_UI_ACCENT_COLOR)}">
             </div>
           ` : ''}
           </div>
@@ -4036,7 +4036,7 @@ class BomRadarCardEditor extends HTMLElement {
         <details class="section" data-section="layers" ${this._openSections.has('layers') ? 'open' : ''}>
           <summary><span><span class="section-title">Available layers</span><span class="section-description">${enabledLayerKeys.length} of ${DEFAULT_ENABLED_LAYERS.length} layers in the picker</span></span></summary>
           <div class="section-content">
-          <p class="help-text" id="enabled-layers-help">Choose which weather layers people can switch between. Keep at least one enabled.</p>
+          <p class="help-text" id="enabled-layers-help">At least one layer stays on.</p>
           <div class="layer-list" role="group" aria-label="Available weather layers" aria-describedby="enabled-layers-help">
             ${BOM_LAYER_GROUPS.map((groupName) => {
               const entries = Object.entries(BOM_LAYERS).filter(([, layer]) => layer.category === groupName);
@@ -4063,7 +4063,7 @@ class BomRadarCardEditor extends HTMLElement {
             </div>
             ${this._toggle('lightning_pulse', 'Pulse on new strike', cfg.lightning_pulse !== false)}
           ` : '') : `
-            <div class="help-text">The <a href="https://github.com/mrk-its/homeassistant-blitzortung" target="_blank" rel="noreferrer">Blitzortung integration</a> is not detected. Add it to Home Assistant to show nearby lightning strikes.</div>
+            <div class="help-text">Add the <a href="https://github.com/mrk-its/homeassistant-blitzortung" target="_blank" rel="noreferrer">Blitzortung integration</a> to show nearby lightning strikes.</div>
           `}
           </div>
         </details>
@@ -4074,20 +4074,18 @@ class BomRadarCardEditor extends HTMLElement {
           <div class="row-inline">
             <div class="row">
               <label for="marker_latitude">Marker latitude</label>
-              <input type="number" id="marker_latitude" step="0.01" min="-90" max="90" placeholder="Home location" aria-describedby="marker-location-help" value="${escapeHtml(cfg.marker_latitude ?? '')}">
+              <input type="number" id="marker_latitude" step="0.01" min="-90" max="90" placeholder="Home location" value="${escapeHtml(cfg.marker_latitude ?? '')}">
             </div>
             <div class="row">
               <label for="marker_longitude">Marker longitude</label>
-              <input type="number" id="marker_longitude" step="0.01" min="-180" max="180" placeholder="Home location" aria-describedby="marker-location-help" value="${escapeHtml(cfg.marker_longitude ?? '')}">
+              <input type="number" id="marker_longitude" step="0.01" min="-180" max="180" placeholder="Home location" value="${escapeHtml(cfg.marker_longitude ?? '')}">
             </div>
           </div>
-          <div class="help-text" id="marker-location-help">Leave blank to use your Home Assistant home location.</div>
           ${this._toggle('use_custom_location_color', 'Custom marker colour', Boolean(cfg.location_color))}
           ${cfg.location_color ? `
             <div class="row">
               <label for="location_color">Marker colour</label>
-              <input type="color" id="location_color" aria-describedby="marker-colour-help" value="${escapeHtml(cfg.location_color || DEFAULT_ACCENT_COLOR)}">
-              <div class="help-text" id="marker-colour-help">Leave custom colour off to use your Home Assistant accent.</div>
+              <input type="color" id="location_color" value="${escapeHtml(cfg.location_color || DEFAULT_ACCENT_COLOR)}">
             </div>
           ` : ''}
           </div>
@@ -4190,15 +4188,13 @@ class BomRadarCardEditor extends HTMLElement {
     } else if (stationMode && publishing && !publishing.has(stationProduct.id)) {
       notices.push(['station-warning', true, `BOM isn&apos;t publishing ${escapeHtml(stationProduct.label)} right now. Your choice is kept, and the card shows the national map until it returns.`]);
     }
-    const help = stationMode
-      ? 'BOM&apos;s classic picture of one radar at a fixed scale, with its own range rings and place names. Experimental: if it stops updating, the card shows the national map and says so.'
-      : 'Centre the national radar mosaic on a radar site. This does not isolate that radar&apos;s observations. Your home marker stays in place.';
-    // Where the classic images come from, and what the optional integration adds.
-    const sourceHelp = !stationMode || !stationProduct ? ''
-      : companionLoaded
-        ? 'Loaded through the BOM Radar Station integration, with loops up to two hours.'
-        : `Loaded from BOM&apos;s classic radar pages, which hold 45 minutes of frames. For loops up to two hours, add the optional <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">BOM Radar Station integration</a>.`;
-    const describedBy = [...notices.map(([id]) => id), 'radar-station-help', ...(sourceHelp ? ['station-source-help'] : [])].join(' ');
+    const help = !stationMode
+      ? 'Centres the national map on a radar. For that radar&apos;s own picture, choose Classic radar.'
+      : !stationProduct ? ''
+        : companionLoaded
+          ? 'BOM&apos;s classic picture of one radar, with its range rings and place names, loaded through the BOM Radar Station integration.'
+          : `BOM&apos;s classic picture of one radar, with its range rings and place names. The loop starts at 45 minutes and grows while the dashboard stays open. For the full loop straight away, add the <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">BOM Radar Station integration</a>.`;
+    const describedBy = [...notices.map(([id]) => id), ...(help ? ['radar-station-help'] : [])].join(' ');
 
     return `
           <fieldset class="radar-view">
@@ -4225,22 +4221,21 @@ class BomRadarCardEditor extends HTMLElement {
               </div>` : ''}
             </div>
             ${notices.map(([id, warning, html]) => `<div class="help-text${warning ? ' editor-warning' : ''}" id="${id}" role="status">${html}</div>`).join('')}
-            <div class="help-text" id="radar-station-help">${help}</div>
-            ${sourceHelp ? `<div class="help-text" id="station-source-help">${sourceHelp}</div>` : ''}
+            ${help ? `<div class="help-text" id="radar-station-help">${help}</div>` : ''}
           </div>
           ${!stationMode && selectedRadar ? `${this._toggle('show_range_rings', 'Distance rings around radar', cfg.show_range_rings === true, 'range-rings-help')}
-          <div class="help-text" id="range-rings-help">Show distances in kilometres at zoom 6 and above, on rain rate, reflectivity and estimated rain 1 hr. Rings are distance guides, not coverage boundaries.</div>` : ''}
+          <div class="help-text" id="range-rings-help">Shown at zoom 6 and above on the observed rain layers. Rings mark distance, not coverage.</div>` : ''}
           ${stationMode ? '' : `<div class="row-inline">
             <div class="row">
               <label for="center_latitude">Centre latitude</label>
-              <input type="number" id="center_latitude" ${selectedRadar ? 'disabled' : ''} step="0.01" min="-90" max="90" placeholder="Home location" aria-describedby="map-centre-help" value="${escapeHtml(cfg.center_latitude ?? '')}">
+              <input type="number" id="center_latitude" ${selectedRadar ? 'disabled' : ''} step="0.01" min="-90" max="90" placeholder="Home location" ${selectedRadar ? 'aria-describedby="map-centre-help"' : ''} value="${escapeHtml(cfg.center_latitude ?? '')}">
             </div>
             <div class="row">
               <label for="center_longitude">Centre longitude</label>
-              <input type="number" id="center_longitude" ${selectedRadar ? 'disabled' : ''} step="0.01" min="-180" max="180" placeholder="Home location" aria-describedby="map-centre-help" value="${escapeHtml(cfg.center_longitude ?? '')}">
+              <input type="number" id="center_longitude" ${selectedRadar ? 'disabled' : ''} step="0.01" min="-180" max="180" placeholder="Home location" ${selectedRadar ? 'aria-describedby="map-centre-help"' : ''} value="${escapeHtml(cfg.center_longitude ?? '')}">
             </div>
           </div>
-          <div class="help-text" id="map-centre-help">${selectedRadar ? 'Saved coordinates are kept while a radar is selected. Choose Home location to use them again.' : 'Leave blank to centre the map on your Home Assistant home location.'}</div>`}`;
+          ${selectedRadar ? '<div class="help-text" id="map-centre-help">Not used while a radar is selected. Your coordinates are kept.</div>' : ''}`}`;
   }
 
   // Home Assistant replaces the hass object on every state change, but its

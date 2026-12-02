@@ -5018,7 +5018,7 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
   assert.equal(editor.shadowRoot.getElementById('station_range').value, '128');
   assert.match(html, /<option value="64" >64 km<\/option>\s*<option value="128" selected>128 km<\/option>\s*<option value="256" >256 km<\/option>\s*<option value="512" >512 km<\/option>/);
-  assert.match(html, /id="station-source-help">Loaded from BOM&apos;s classic radar pages, which hold 45 minutes of frames\. For loops up to two hours, add the optional <a href="https:\/\/github\.com\/AshtonAU\/bom-radar-card\/blob\/main\/companion\/README\.md" target="_blank" rel="noreferrer">BOM Radar Station integration<\/a>\.</);
+  assert.match(html, /id="radar-station-help">BOM&apos;s classic picture of one radar, with its range rings and place names\. The loop starts at 45 minutes and grows while the dashboard stays open\. For the full loop straight away, add the <a href="https:\/\/github\.com\/AshtonAU\/bom-radar-card\/blob\/main\/companion\/README\.md" target="_blank" rel="noreferrer">BOM Radar Station integration<\/a>\.</);
   assert.doesNotMatch(html, /class="help-text editor-warning"/, 'classic radar without the integration is not a problem to warn about');
   assert.doesNotMatch(html, /id="center_latitude"/, 'centre coordinates belong to the national map');
   assert.doesNotMatch(html, /id="show_range_rings"/, 'station products carry their own range rings');
@@ -5036,7 +5036,7 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   assert.match(editor.shadowRoot.innerHTML, /id="show_range_rings"/);
   // The choice stays on offer, with or without the integration.
   assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
-  assert.doesNotMatch(editor.shadowRoot.innerHTML, /station-source-help/);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">Centres the national map on a radar\. For that radar&apos;s own picture, choose Classic radar\.</);
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR043', 'back to the centred radar at 128 km');
   assert.equal(Object.hasOwn(emitted.at(-1), 'radar_station'), false);
@@ -5062,14 +5062,14 @@ test('editor offers classic radar to everyone and says where its images come fro
   // Without the integration: one click, the radar nearest home, images from BOM's pages.
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR663');
-  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">BOM&apos;s classic picture of one radar at a fixed scale/);
-  assert.match(editor.shadowRoot.innerHTML, /id="station-source-help">Loaded from BOM&apos;s classic radar pages, which hold 45 minutes of frames/);
-  assert.match(editor.shadowRoot.innerHTML, /aria-describedby="radar-station-help station-source-help"/);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">BOM&apos;s classic picture of one radar, with its range rings and place names\. The loop starts at 45 minutes/);
+  assert.match(editor.shadowRoot.innerHTML, /add the <a [^>]+>BOM Radar Station integration<\/a>/);
+  assert.match(editor.shadowRoot.innerHTML, /aria-describedby="radar-station-help"/);
   assert.doesNotMatch(editor.shadowRoot.innerHTML, /class="help-text editor-warning"/);
 
   // With the integration set up the same card says it uses it.
   editor.hass = stationEditorHass({}, async () => catalogueReply());
-  assert.match(editor.shadowRoot.innerHTML, /id="station-source-help">Loaded through the BOM Radar Station integration, with loops up to two hours\.</);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">BOM&apos;s classic picture of one radar, with its range rings and place names, loaded through the BOM Radar Station integration\.</);
   assert.equal(emitted.at(-1).station_product, 'IDR663', 'the saved station is untouched');
 });
 
@@ -5852,7 +5852,7 @@ test('editor round-trips forecast frame spacing and omits the default from saved
   editor.hass = issueHass();
   editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 'invalid' }));
   assert.equal(editor.shadowRoot.getElementById('forecast_step_hours').value, '3');
-  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 24 hours of this forecast\. Space frames further apart/);
+  assert.match(editor.shadowRoot.innerHTML, /id="forecast-step-help">9 frames play the next 24 hours\.</);
   let config;
   editor.addEventListener('config-changed', event => { config = event.detail.config; });
   for (const hours of [6, 12, 24, 3]) {
@@ -5867,11 +5867,11 @@ test('editor round-trips forecast frame spacing and omits the default from saved
   }
   // The help text states what the current layer, frame count and spacing play.
   editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 12 }));
-  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 4 days of this forecast/);
+  assert.match(editor.shadowRoot.innerHTML, /9 frames play the next 4 days\./);
   editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 12, frame_count: 4 }));
-  assert.match(editor.shadowRoot.innerHTML, /4 frames play the next 36 hours of this forecast/);
+  assert.match(editor.shadowRoot.innerHTML, /4 frames play the next 36 hours\./);
   editor.setConfig(issueConfig({ layer: 'wave_total_height', forecast_step_hours: 24 }));
-  assert.match(editor.shadowRoot.innerHTML, /3 frames play the next 2 days of this forecast\. BOM forecasts this layer fewer days ahead/);
+  assert.match(editor.shadowRoot.innerHTML, /3 frames play the next 2 days\. BOM forecasts this layer fewer days ahead\./);
   editor.setConfig(issueConfig({ layer: 'air_temperature', forecast_step_hours: 24, frame_count: 1 }));
   assert.match(editor.shadowRoot.innerHTML, /One frame shows the start of this forecast/);
   // Radar layers explain that the setting does not apply to them.
@@ -5957,7 +5957,7 @@ test('editor moves the loop length with the radar view and offers the longer cla
   assert.equal(Object.hasOwn(emitted.at(-1), 'frame_count'), false);
   assert.equal(frames().value, '');
   assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="18"/);
-  assert.match(editor.shadowRoot.innerHTML, /Classic radar plays up to 24 frames, about two hours\. Left blank it plays 18, about 90 minutes/);
+  assert.match(editor.shadowRoot.innerHTML, /Blank plays 18 frames, about 90 minutes\. The most is 24, about two hours\./);
 
   // The classic loop can be set to its two-hour maximum.
   frames().value = '24';
@@ -5982,8 +5982,8 @@ test('editor moves the loop length with the radar view and offers the longer cla
   editor.hass = issueHass();
   editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713' });
   assert.equal(frames().value, '');
-  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="9"/);
-  assert.match(editor.shadowRoot.innerHTML, /BOM&apos;s classic radar pages hold 9 frames, 45 minutes\. With the BOM Radar Station integration, classic radar plays up to 24\./);
+  assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="18"/);
+  assert.match(editor.shadowRoot.innerHTML, /Starts at 9 frames and grows while the dashboard stays open\. Blank grows to 18, about 90 minutes; the most is 24\./);
   // A saved longer loop is shown as saved, and an unrelated edit keeps it.
   editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713', frame_count: 18 });
   assert.equal(frames().value, '18');
