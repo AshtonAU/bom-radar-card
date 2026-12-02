@@ -18,7 +18,7 @@ import {
   pulseScale,
   removeLightningLayers,
 } from './lightning.js';
-import { getFixedHeightGridOptions } from './grid-options.js';
+import { getAutoHeightGridOptions, getFixedHeightGridOptions } from './grid-options.js';
 import { TILE_FAILED, TILE_OUT_OF_BOUNDS, loadImageWithRetry } from './image-retry.js';
 import { createResizeGuardedMap, invalidateMapSizeIfVisible } from './map-resize.js';
 import {
@@ -106,7 +106,7 @@ import { getLayerPickerBounds } from './layer-picker-layout.js';
 import { UI_THEME_CSS, getUiTheme, normalizeUiTheme, syncUiTheme, observeUiTheme } from './ui-theme.js';
 import { createAutoHideControls } from './auto-hide-controls.js';
 
-const CARD_VERSION = '1.17.0';
+const CARD_VERSION = '1.17.1';
 const DEFAULT_ACCENT_COLOR = '#00BCD4';
 const DEFAULT_UI_ACCENT_COLOR = '#F8FAFC';
 
@@ -128,6 +128,7 @@ const MAX_OVERZOOM_DISPLAY_ZOOM = 10;
 const MAX_MAP_HEIGHT = 4096;
 const MAX_TIMEOUT_DELAY_MS = 2147483647;
 const RADAR_REFRESH_INTERVAL_MS = 300000;
+const AUTO_HEIGHT_ESTIMATE = 460;
 // BOM's national products hold nine frames. Its station feed holds roughly 85
 // to 130 minutes of five-minute frames, so station cards play 90 minutes by
 // default and up to two hours.
@@ -929,6 +930,18 @@ ha-card {
 .card-content.has-station-label-inset .station-viewport {
   top: var(--bom-station-label-inset, 40px);
 }
+/* Automatic height: the card is as tall as the square picture is wide, plus
+   the playback bar and any title band. */
+.card-content.is-auto-height #map {
+  height: auto;
+  aspect-ratio: 1 / 1;
+}
+.card-content.is-auto-height.has-playback {
+  padding-bottom: calc(var(--bom-control-size) + 16px);
+}
+.card-content.is-auto-height.has-station-label-inset {
+  padding-top: var(--bom-station-label-inset, 40px);
+}
 .station-scene[hidden] {
   display: none;
 }
@@ -1588,6 +1601,8 @@ class BomRadarCard extends HTMLElement {
   }
 
   _getEstimatedCardHeight() {
+    // An automatic height follows the card's width; assume a typical column.
+    if (this._config?.map_height_auto) return AUTO_HEIGHT_ESTIMATE;
     return this._config?.map_height || 300;
   }
 
@@ -1684,6 +1699,8 @@ class BomRadarCard extends HTMLElement {
       show_attribution: config.show_attribution !== false,
       show_layer_label: config.show_layer_label === true,
       map_height: clampPositiveInteger(config.map_height, 300, 1, MAX_MAP_HEIGHT),
+      // A classic radar card with no height (or `auto`) fits its square picture.
+      map_height_auto: Boolean(stationProduct) && (isBlankConfigValue(config.map_height) || config.map_height === 'auto'),
       dark_basemap: darkBasemap,
       basemap_provider: basemapProvider,
       basemap_style: basemapStyle,
@@ -1765,6 +1782,7 @@ class BomRadarCard extends HTMLElement {
   }
 
   getGridOptions() {
+    if (this._config?.map_height_auto) return getAutoHeightGridOptions();
     return getFixedHeightGridOptions(this._getEstimatedCardHeight());
   }
 
@@ -1789,8 +1807,8 @@ class BomRadarCard extends HTMLElement {
     replaceShadowContentPreservingCardMod(this.shadowRoot, `
       <style>${LEAFLET_CSS}${CARD_CSS}</style>
       <ha-card style="--bom-card-radius:${this._config.square_style ? '0px' : 'var(--ha-card-border-radius, var(--ha-border-radius-lg, 12px))'}; --bom-chrome-opacity:${this._config.chrome_opacity}; --bom-ui-accent-color:${this._config.accent_color || 'var(--bom-default-accent)'}; --bom-map-accent-color:${this._config.location_color || `var(--accent-color, ${DEFAULT_ACCENT_COLOR})`}">
-        <div class="card-content${this._config.square_style ? ' is-square' : ''}${this._config.show_playback ? ' has-playback' : ''}">
-          <div id="map" style="height: ${this._config.map_height}px"></div>
+        <div class="card-content${this._config.square_style ? ' is-square' : ''}${this._config.show_playback ? ' has-playback' : ''}${this._config.map_height_auto ? ' is-auto-height' : ''}">
+          <div id="map"${this._config.map_height_auto ? '' : ` style="height: ${this._config.map_height}px"`}></div>
           <div class="loading-overlay" id="loading">
             <div class="spinner"></div>
             <div class="loading-text">Loading BOM weather data</div>
@@ -3939,9 +3957,12 @@ class BomRadarCardEditor extends HTMLElement {
             </div>
             <div class="row">
               <label for="map_height">Card height (px)</label>
-              <input type="number" id="map_height" min="150" max="800" value="${escapeHtml(cfg.map_height || 300)}">
+              ${stationFrames
+                ? `<input type="number" id="map_height" min="150" max="800" placeholder="Fits the radar" aria-describedby="map-height-help" value="${escapeHtml(Number.isFinite(Number(cfg.map_height)) && !isBlankConfigValue(cfg.map_height) ? cfg.map_height : '')}">`
+                : `<input type="number" id="map_height" min="150" max="800" value="${escapeHtml(cfg.map_height || 300)}">`}
             </div>
           </div>
+          ${stationFrames ? '<div class="help-text" id="map-height-help">Leave blank to fit the radar picture to the card&apos;s width.</div>' : ''}
           ${this._toggle('allow_overzoom', 'Closer zoom · experimental', cfg.allow_overzoom === true, 'overzoom-help')}
           <div class="help-text" id="overzoom-help">Allow zoom levels up to 10. This enlarges the map without adding weather detail.</div>
           ${this._toggle('lock_map', 'Lock map position', cfg.lock_map === true, 'lock-map-help')}
@@ -4611,6 +4632,8 @@ class BomRadarCardEditor extends HTMLElement {
       (viewChange === 'national' && config.frame_count > MAX_MOSAIC_FRAMES)) {
       delete config.frame_count;
     }
+    // Classic radar fits its square picture; the national map has its own height.
+    if (viewChange) delete config.map_height;
 
     const toggleFields = [
       'auto_hide_controls', 'lock_map',

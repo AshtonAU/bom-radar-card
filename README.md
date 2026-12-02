@@ -10,7 +10,7 @@ Native Australian Bureau of Meteorology radar and weather layers for Home Assist
 [![CI](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml/badge.svg)](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Current release: v1.17.0**
+**Current release: v1.17.1**
 
 </div>
 
@@ -122,7 +122,7 @@ not need conversion.
 | `show_range_rings` | boolean | `false` | Distance rings around the selected `radar_station`, visible at zoom 6 and above on rain rate, reflectivity and estimated rain 1 hr. |
 | `station_product` | string | none | Show a BOM radar's own fixed rain product instead of the national mosaic, for example `IDR043` (Newcastle 128 km) or `IDR713` (Sydney 128 km). Choose it under **Map → Radar view → Classic radar**. Any of BOM's standard 64, 128, 256 or 512 km products that the radar offers. No extra setup needed; the optional [BOM Radar Station integration](companion/README.md) plays the full loop as soon as the card opens. Falls back to the labelled national mosaic when the imagery is unavailable. |
 | `zoom_level` | number | `7` | Display zoom from 3–8, or 3–10 with `allow_overzoom`. |
-| `map_height` | number | `300` | Map height in pixels. YAML values are capped at 4096 px. |
+| `map_height` | number | `300` | Map height in pixels. YAML values are capped at 4096 px. Classic radar cards fit their square picture to the card width when this is left out or set to `auto`. |
 | `allow_overzoom` | boolean | `false` | Scale BOM's native z8 radar tiles up to display zoom 10. |
 | `basemap_provider` | string | `bom` | `bom`, `carto`, `stadia`, or `esri`. |
 | `basemap_style` | string | `auto` | Provider style, including automatic day/night switching where supported. |

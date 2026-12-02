@@ -9,3 +9,13 @@ export function getFixedHeightGridOptions(mapHeight) {
     max_columns: 12,
   };
 }
+
+// A card whose height follows its width: the dashboard sizes it to its content.
+export function getAutoHeightGridOptions() {
+  return {
+    rows: 'auto',
+    columns: 12,
+    min_columns: 6,
+    max_columns: 12,
+  };
+}

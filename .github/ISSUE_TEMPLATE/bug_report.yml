@@ -33,7 +33,7 @@ body:
     attributes:
       label: Card version
       description: Which BOM Radar Card version are you using?
-      placeholder: v1.17.0
+      placeholder: v1.17.1
     validations:
       required: true
   - type: input
