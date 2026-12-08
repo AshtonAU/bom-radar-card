@@ -51,6 +51,11 @@ jobs:
       - name: Run companion integration tests
         run: python -m unittest discover -s companion/tests
 
+      - name: Validate companion download
+        run: |
+          npm run package:companion
+          python .github/scripts/check-companion-zip.py
+
       - name: Build bundle
         run: npm run build
 
@@ -58,4 +63,6 @@ jobs:
         run: npm run check:release
 
       - name: Verify committed dist is up to date
-        run: git diff --exit-code -- dist/bom-radar-card.js
+        run: |
+          git ls-files --error-unmatch dist/bom-radar-card.js
+          git diff --exit-code HEAD -- dist/bom-radar-card.js

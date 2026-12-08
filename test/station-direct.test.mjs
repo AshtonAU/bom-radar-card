@@ -281,3 +281,42 @@ test('classic images load only at the size BOM publishes', async (t) => {
   t.mock.timers.tick(15_000);
   await assert.rejects(hung.ready, /did not load within 15 s/);
 });
+
+test('only the last card leaving a range cancels discovery, and returning starts a fresh search', async () => {
+  const requests = [];
+  const finder = createDirectFrameFinder({
+    now: () => at('2026-12-01T23:26:00Z'),
+    probe: async (url, { signal }) => {
+      requests.push(url);
+      if (requests.length === 1) await new Promise(resolve => signal.addEventListener('abort', resolve));
+      return true;
+    },
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+  const a = finder.find('IDR043', first.signal);
+  const b = finder.find('IDR043', second.signal);
+  await Promise.resolve();
+  first.abort();
+  await Promise.resolve();
+  assert.equal(requests.length, 1);
+  second.abort();
+  const retry = finder.find('IDR043');
+  await Promise.all([assert.rejects(a, {name:'AbortError'}), assert.rejects(b, {name:'AbortError'})]);
+  assert.equal((await retry).length, 9);
+  assert.equal(requests.length, 10, 'the cancelled search did not continue probing');
+});
+
+test('a Classic image waits for decode and releasing it cancels the handoff', async () => {
+  const image = fakeImage([512, 512]);
+  let decoded;
+  image.decode = () => new Promise(resolve => { decoded = resolve; });
+  image.removeAttribute = name => { assert.equal(name, 'src'); image.url = ''; };
+  const loader = loadDirectStationImage('pending-frame', image, 512);
+  await Promise.resolve();
+  assert.equal(typeof decoded, 'function');
+  loader.dispose();
+  assert.equal(image.url, '');
+  decoded();
+  await assert.rejects(loader.ready, /released/);
+});

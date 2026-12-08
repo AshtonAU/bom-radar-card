@@ -324,3 +324,24 @@ test('availability requests have a deadline and are cached per Home Assistant co
   assert.deepEqual(calls, [connection, connection, other], 'another connection asks for itself');
   clearStationCatalogueStatus();
 });
+
+test('switching range releases only this card’s interest in an integration image', async () => {
+  clearSharedStationImages();
+  let finish;
+  let requestSignal;
+  const hass = { fetchWithAuth(_path, { signal }) {
+    requestSignal = signal;
+    return new Promise(resolve => { finish = resolve; });
+  } };
+  const path = '/api/bom_radar_station/IDR043/layers/range.png';
+  const first = loadStationImage(hass, path, {}, 512);
+  const second = loadStationImage(hass, path, {}, 512);
+  await flush();
+  first.dispose();
+  assert.equal(requestSignal.aborted, false);
+  second.dispose();
+  assert.equal(requestSignal.aborted, true);
+  finish({ ok: true, blob: async () => ({}) });
+  await Promise.all([assert.rejects(first.ready), assert.rejects(second.ready)]);
+  clearSharedStationImages();
+});

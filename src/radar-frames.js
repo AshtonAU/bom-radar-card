@@ -1,3 +1,5 @@
+import { formatNumber } from './time-format.js';
+
 import { TILE_FAILED } from './image-retry.js';
 
 // A frame is usable only when every weather tile Leaflet currently needs for
@@ -165,10 +167,10 @@ export function createFrameCommitWaiter({
   };
 }
 
-export function formatDataAge(ageMs) {
+export function formatDataAge(ageMs, locale) {
   const minutes = Math.max(0, Math.floor((Number.isFinite(ageMs) ? ageMs : 0) / 60_000));
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 60) return `${formatNumber(minutes, locale)} min`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours} h`;
-  return `${Math.floor(hours / 24)} days`;
+  if (hours < 48) return `${formatNumber(hours, locale)} h`;
+  return `${formatNumber(Math.floor(hours / 24), locale)} days`;
 }

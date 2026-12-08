@@ -10,6 +10,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 
 from .const import DOMAIN, LOGGER, TITLE
+from .ftp_session import async_run_ftp
 from .station import PRODUCT_ERRORS, SESSION_ERRORS, fetch_publishing
 
 
@@ -24,7 +25,7 @@ class BomRadarStationConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             try:
-                publishing = await self.hass.async_add_executor_job(fetch_publishing, datetime.now(UTC))
+                publishing = await async_run_ftp(self.hass.async_add_executor_job, fetch_publishing, datetime.now(UTC))
             except SESSION_ERRORS + PRODUCT_ERRORS as err:
                 LOGGER.warning("BOM FTP check failed: %s", err)
                 errors["base"] = "cannot_connect"

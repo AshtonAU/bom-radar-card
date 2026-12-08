@@ -86,7 +86,7 @@ export function createTimestampAvailabilityResolver({
   }
 
   return {
-    async resolve({ cacheKey, timestamps, stepMinutes, isCurrent }) {
+    async resolve({ cacheKey, timestamps, stepMinutes, isCurrent, singleObservation = false }) {
       if (!Array.isArray(timestamps) || timestamps.length === 0) {
         throw new TypeError('timestamps must be a non-empty array');
       }
@@ -99,7 +99,15 @@ export function createTimestampAvailabilityResolver({
 
       const original = [...timestamps];
       if (!requestIsCurrent(isCurrent)) return original;
-      if (original.length === 1) return original;
+      if (original.length === 1) {
+        const [latest] = original;
+        if (!singleObservation) return original;
+        const published = await getAvailability(cacheKey, latest);
+        if (published || !requestIsCurrent(isCurrent)) return original;
+        const previous = shiftTimestamp(latest, -1, stepMinutes);
+        const previousPublished = await getAvailability(cacheKey, previous);
+        return previousPublished && requestIsCurrent(isCurrent) ? [previous] : original;
+      }
 
       const firstTimestamp = original[0];
       const lastTimestamp = original.at(-1);

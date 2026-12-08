@@ -1,5 +1,67 @@
 # Changelog
 
+## v1.18.0 - 2026-12-22
+
+### Added
+
+- Classic radar can switch range from its playback bar. Pick 64, 128, 256 or
+  512 km, whichever that radar offers. The picture stays on screen until the
+  new range has loaded, and the card opens on your saved range again next
+  time. Hide the control with `show_range_switch: false`.
+- An optional timeline handle you can drag to move through the frames. Turn on
+  **Playback → Show timeline handle** or set `show_scrubber: true`.
+- Show people and devices on the national map with `entities`, or under
+  **Map → Map entities** in the editor. Markers move as their location updates
+  without moving the map, and tapping one opens its details in Home Assistant.
+
+### Changed
+
+- Classic radar's playback bar is attached beneath the picture, full width,
+  instead of floating in a strip of its own.
+- In a panel view, Classic radar fits the screen height too, so the playback
+  bar stays on screen on wall tablets.
+- The timeline is one control: tap anywhere on it, or use the arrow, Home and
+  End keys. Frames still loading or missing are skipped. It looks the same as
+  before.
+- The card editor starts with the radar view. Classic radar shows its station,
+  range and height first, and the national map settings it falls back to sit
+  in their own section. Switching views and back keeps the height and location
+  you set. Station search results are easier to read on phones.
+- When a device asks for reduced motion, the radar starts paused unless you
+  choose how it starts under **Playback → When the card opens**.
+- Frame times follow your Home Assistant language and time format, the same as
+  the rest of Home Assistant. With the default settings in English that means
+  am and pm. Choose 24 hours under **Profile → Time format** to keep 24-hour
+  times.
+- The "Not updated" warning now reads "No new picture from BOM · 20 min old", so
+  it is clear what is missing.
+- Install steps now cover the Marketplace in Home Assistant 2026.11 and later.
+
+### Fixed
+
+- Classic radar no longer spills over the cards below it when the dashboard has
+  a height saved for the card. The picture shrinks to fit and the playback bar
+  stays inside the card. Turn on **Fit height to content** under **Layout** in
+  the card editor to fill the card width again.
+- Changing how Classic radar loads its pictures no longer leaves a gap with no
+  radar on screen.
+- Keyboard and screen reader users no longer land on the hidden national map
+  behind Classic radar.
+- Play is disabled until there is a radar frame to play, and status messages
+  fit on phones.
+- A missing background map now shows "Background map unavailable" instead of
+  radar on a blank background.
+- Playing once waits briefly for a late frame instead of skipping it, and the
+  animation pauses while the card is scrolled out of view.
+- Zooming in with `allow_overzoom` no longer hides the old picture warning.
+- With `frame_count: 1`, the card shows the previous radar frame while BOM
+  publishes the latest one.
+- Lightning appears when the Blitzortung integration is added, without a
+  browser refresh.
+- BOM Radar Station integration 0.3.1 waits the full retry time after a failed
+  BOM connection, stops downloads when it is unloaded, ends a download session
+  after two minutes and frees memory sooner.
+
 ## v1.17.1 - 2026-12-02
 
 ### Changed

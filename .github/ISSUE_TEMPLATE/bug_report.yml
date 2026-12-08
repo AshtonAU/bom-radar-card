@@ -33,7 +33,7 @@ body:
     attributes:
       label: Card version
       description: Which BOM Radar Card version are you using?
-      placeholder: v1.17.1
+      placeholder: v1.18.0
     validations:
       required: true
   - type: input
@@ -41,7 +41,7 @@ body:
     attributes:
       label: Home Assistant version
       description: Which Home Assistant version are you running?
-      placeholder: 2026.3.4
+      placeholder: 2026.11.x
     validations:
       required: true
   - type: dropdown
@@ -49,6 +49,7 @@ body:
     attributes:
       label: Install method
       options:
+        - Marketplace
         - HACS
         - Manual resource
     validations:
@@ -57,7 +58,7 @@ body:
     id: config
     attributes:
       label: Card configuration
-      description: Paste the card YAML if relevant.
+      description: Before pasting YAML, remove basemap_api_key, carto_api_key, and exact home coordinates from the center and marker latitude/longitude fields.
       render: yaml
   - type: textarea
     id: notes

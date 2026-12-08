@@ -1,3 +1,4 @@
+import { formatLabelNumbers } from './time-format.js';
 import { getLayerLegend } from './bom-legends.js';
 
 // Keep the existing radar appearance. All other continuous palettes use evenly
@@ -15,7 +16,12 @@ function escapeHtml(value) {
   })[character]);
 }
 
-export function getLegendConfig(layerKey) {
+function bandText(label, unit, locale) {
+  const text = formatLabelNumbers(label, locale).replaceAll(' - ', '–');
+  return unit ? `${text} ${unit}` : text;
+}
+
+export function getLegendConfig(layerKey, locale) {
   const legend = getLayerLegend(layerKey);
   if (!legend || legend.kind === 'direction') return null;
 
@@ -29,31 +35,31 @@ export function getLegendConfig(layerKey) {
     const position = kind === 'radar' ? RADAR_STOP_POSITIONS[index] : percentage(index, bands.length - 1);
     return `${color} ${position}%`;
   });
-  const meaning = layerKey === 'reflectivity' ? 'weaker to stronger radar echoes; qualitative colour key'
-    : layerKey === 'rain_rate' ? 'lighter to heavier rainfall; qualitative colour key'
-      : kind === 'categorical' ? 'discrete colour categories'
-        : 'qualitative colour gradient, not a numerical axis';
-  const ranges = bands.map(({ label }) => `${label}${kind === 'categorical' ? '' : ` ${legend.unit}`}`).join('; ');
+  const meaning = layerKey === 'reflectivity' ? 'weaker to stronger radar echoes'
+    : layerKey === 'rain_rate' ? 'lighter to heavier rain'
+      : kind === 'categorical' ? 'colours by category'
+        : 'colours from low to high';
+  const ranges = bands.map(({ label }) => bandText(label, kind === 'categorical' ? '' : legend.unit, locale)).join(', ');
   return {
     ...legend,
     gradient: `linear-gradient(90deg, ${stops.join(', ')})`,
-    ariaLabel: `${legend.title}: ${meaning}. ${ranges}.`,
+    ariaLabel: `${formatLabelNumbers(legend.title, locale)} · ${meaning} · ${ranges}`,
   };
 }
 
-export function renderLegendHtml(layerKey) {
-  const legend = getLegendConfig(layerKey);
+export function renderLegendHtml(layerKey, locale) {
+  const legend = getLegendConfig(layerKey, locale);
   if (!legend) return '';
   return `<div class="legend-card" data-layer="${escapeHtml(layerKey)}" role="img" aria-label="${escapeHtml(legend.ariaLabel)}">
     <div class="legend-scale" aria-hidden="true" style="background:${legend.gradient}"></div>
   </div>`;
 }
 
-export function renderLegendBandsHtml(layerKey) {
+export function renderLegendBandsHtml(layerKey, locale) {
   const legend = getLayerLegend(layerKey);
   if (!legend || legend.kind === 'direction') return '';
-  const unit = legend.kind === 'categorical' ? '' : ` ${legend.unit}`;
+  const unit = legend.kind === 'categorical' ? '' : legend.unit;
   return `<ul class="bom-key-bands">${legend.bands.map(({ label, rgba }) =>
-    `<li><span class="bom-key-swatch" aria-hidden="true" style="background:${cssColor(rgba)}"></span><span>${escapeHtml(label + unit)}</span></li>`,
-  ).join('')}</ul><p class="bom-key-note">BOM colour bands, not a reading at your location.</p>`;
+    `<li><span class="bom-key-swatch" aria-hidden="true" style="background:${cssColor(rgba)}"></span><span>${escapeHtml(bandText(label, unit, locale))}</span></li>`,
+  ).join('')}</ul><p class="bom-key-note">${legend.kind === 'categorical' ? 'Match each colour to a category on the map.' : 'Match each colour to a range on the map.'}</p>`;
 }

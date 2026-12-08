@@ -1,0 +1,6 @@
+# Releasing BOM Radar Card
+
+1. Set the card version in the package and lockfile, `CARD_VERSION`, README, changelog and bug report example. The station integration has its own version in `companion/custom_components/bom_radar_station/manifest.json`. Bump it when the integration changes.
+2. Use the Node version in `.nvmrc`. Run `npm ci`, `npm test` and `npm run build`. Include the rebuilt `dist/bom-radar-card.js` in the release commit. Pass the intended tag to `npm run check:release`, for example `npm run check:release -- v1.18.0`.
+3. Tag the reviewed release commit with `v` followed by the card version and push that tag. **Actions → Draft release → Run workflow** also accepts an existing tag. Both paths test and build the tagged source, compare the bundle with Git, run the companion tests, and verify the ZIP against the tagged integration.
+4. Open the draft under **Releases**. Give it a title like earlier releases (for example `v1.18.0: Range switch and map entities`) and replace the generated notes with the written release notes. Review its tag, notes and both downloads (`bom-radar-card.js` and `bom_radar_station.zip`), then publish when ready. Publishing makes the assets available to Marketplace and manual installers.

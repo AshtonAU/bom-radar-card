@@ -50,8 +50,8 @@ test('preserves Leaflet absolute positioning for the home marker icon', () => {
 test('uses shared theme typography and keeps playback hover unfilled with visible keyboard focus', () => {
   assert.equal(getCssProperty(cardCss, ':host', 'font-family'), 'var(--bom-font-family)');
   assert.equal(getCssProperty(cardCss, '.play-btn', 'background'), 'none');
-  assert.equal(getCssProperty(cardCss, '.play-btn:hover', 'color'), 'var(--bom-text)');
-  assert.doesNotMatch(cardCss.match(/\.play-btn:hover\s*\{([^}]*)\}/)[1], /background/);
+  assert.equal(getCssProperty(cardCss, '.play-btn:enabled:hover', 'color'), 'var(--bom-text)');
+  assert.doesNotMatch(cardCss.match(/\.play-btn:enabled:hover\s*\{([^}]*)\}/)[1], /background/);
   assert.match(cardCss, /\.play-btn:focus-visible[^}]*outline: 2px solid/);
 });
 
@@ -74,7 +74,7 @@ test('map actions share one toolbar with consistent sizes and no repeated contro
 test('loading uses theme text colour while interactive highlights retain their accent', () => {
   assert.equal(getCssProperty(cardCss, '.spinner', 'border-top-color'), 'var(--bom-text)');
   assert.equal(getCssProperty(cardCss, '.spinner', 'border'), '2px solid color-mix(in srgb, var(--bom-text) 15%, transparent)');
-  assert.equal(getCssProperty(cardCss, '.frame-dot.active::after', 'background'), 'var(--bom-ui-accent-color, #F8FAFC)');
+  assert.equal(getCssProperty(cardCss, '.frame-dot.active', 'background'), 'var(--bom-ui-accent-color)');
 });
 
 test('layer grid has a fixed header and an internally scrolling body', () => {
@@ -102,4 +102,19 @@ test('isolates Leaflet below card-owned controls and overlays', () => {
   assert.ok(mapZIndex < controlsZIndex);
   assert.ok(mapZIndex < badgeZIndex);
   assert.ok(mapZIndex < legendZIndex);
+});
+
+test('automatic panel width reserves the header, optional title and attached playback bar', () => {
+  const panel = ':host([data-layout="panel"]) .card-content.is-auto-height';
+  assert.match(getCssProperty(cardCss, panel, 'width'), /min\(100%,.*100dvh - var\(--header-height, 0px\) - var\(--bom-panel-footer\) - var\(--bom-panel-title\)/);
+  assert.equal(getCssProperty(cardCss, panel, 'margin-inline'), 'auto');
+  assert.equal(getCssProperty(cardCss, panel + '.has-playback', '--bom-panel-footer'), 'var(--bom-station-bar-height)');
+  assert.equal(getCssProperty(cardCss, panel + '.has-station-label-inset', '--bom-panel-title'), 'var(--bom-station-label-inset, 40px)');
+});
+
+test('fallback status on an automatic-height Classic card clears the attached bar and map credit', () => {
+  const bottom = getCssProperty(cardCss, '.card-content.is-auto-height.has-playback:not(.is-station) .radar-status', 'bottom');
+  assert.match(bottom, /var\(--bom-station-bar-height\)/);
+  assert.match(bottom, /var\(--bom-status-credit-inset, 0px\)/);
+  assert.equal(getCssProperty(leafletCss, '.card-content.has-fallback-radar .bom-radar-station span', 'display'), 'none');
 });

@@ -124,6 +124,12 @@ function buildEditorControls(document, html) {
   const selectPattern = /<select\b([^>]*\bid="[^"]+"[^>]*)>([\s\S]*?)<\/select>/g;
   const inputPattern = /<input\b([^>]*\bid="[^"]+"[^>]*)>/g;
 
+  for (const match of html.matchAll(/<(ha-entit(?:y|ies)-picker)\b([^>]*\bid="[^"]+"[^>]*)>/g)) {
+    const picker = document.createElement(match[1]);
+    picker.id = readHtmlAttribute(match[2], 'id');
+    fragment.appendChild(picker);
+  }
+
   for (const match of html.matchAll(selectPattern)) {
     const [, attributes, options] = match;
     const select = document.createElement('select');
@@ -257,6 +263,10 @@ class FakeElement {
     if (name === 'class') this.className = stringValue;
   }
 
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
+
   getAttribute(name) {
     return this.attributes[name] ?? null;
   }
@@ -278,7 +288,16 @@ class FakeElement {
     return true;
   }
 
+  setPointerCapture(pointerId) {
+    this.capturedPointer = pointerId;
+  }
+
+  hasPointerCapture(pointerId) {
+    return this.capturedPointer === pointerId;
+  }
+
   click() {
+    if (this.disabled) return;
     this.dispatchEvent({ type: 'click', target: this });
   }
 
@@ -349,6 +368,10 @@ function buildCardFragment(document, html) {
   loading.className = 'loading-overlay';
   loading.innerHTML = '<div class="spinner"></div><div class="loading-text">Loading BOM weather data</div>';
 
+  const announcement = document.createElement('div');
+  announcement.id = 'radar-announcement';
+  announcement.setAttribute('role', readHtmlAttribute(html.match(/<div([^>]*id="radar-announcement"[^>]*)>/)[1], 'role'));
+  content.appendChild(announcement);
   content.appendChild(map);
   content.appendChild(loading);
 
@@ -361,6 +384,10 @@ function buildCardFragment(document, html) {
     const timeline = document.createElement('div');
     timeline.id = 'timeline';
     timeline.className = 'timeline';
+    const attributes = html.match(/<div([^>]*id="timeline"[^>]*)>/)[1];
+    for (const key of ['role', 'tabindex', 'aria-valuemin', 'aria-label']) {
+      timeline.setAttribute(key, readHtmlAttribute(attributes, key));
+    }
     const label = document.createElement('span');
     label.id = 'time-label';
     label.textContent = '--:--';
@@ -450,6 +477,7 @@ class FakeImageElement extends FakeElement {
 
   // Station images arrive as blob: URLs created from the companion's responses.
   decode() {
+    if (this.naturalWidth && !this.src.startsWith('blob:')) return Promise.resolve();
     const blob = this.ownerDocument.objectUrls.get(this.attributes.src);
     if (!blob || blob.corrupt) return Promise.reject(new Error('EncodingError'));
     this.naturalWidth = blob.width;
@@ -589,6 +617,9 @@ function createLeafletDouble(document, renderControlContainers = false) {
         attributions: [],
         setPrefix: () => {},
         addAttribution: (attribution) => this.attributionControl.attributions.push(attribution),
+        removeAttribution: (attribution) => {
+          this.attributionControl.attributions = this.attributionControl.attributions.filter(item => item !== attribution);
+        },
       };
     }
 
@@ -846,6 +877,10 @@ function createLeafletDouble(document, renderControlContainers = false) {
       const marker = {
         latlng,
         options,
+        setLatLng(next) {
+          this.latlng = next;
+          return this;
+        },
         addTo(map) {
           if (typeof map.addLayer === 'function') map.addLayer(marker);
           else map.layers.push(marker);
@@ -1002,6 +1037,10 @@ function createHarness({
       });
     }
 
+    removeAttribute(name) {
+      if (name === 'src') this._src = '';
+    }
+
     get src() {
       return this._src;
     }
@@ -1049,9 +1088,11 @@ function createHarness({
   }
 
   const sandbox = vm.createContext({
+    AbortController, AbortSignal,
     __leafletTestDouble: leaflet,
     window,
     document,
+    getComputedStyle: () => ({ columnGap: '3px' }),
     Image: FakeImage,
     customElements,
     HTMLElement: FakeHTMLElement,
@@ -1145,6 +1186,16 @@ async function flushUntil(predicate, message = 'condition was not met') {
 
 function timeline(card) {
   return card.shadowRoot.getElementById('timeline');
+}
+
+function scrubToFrame(card, index) {
+  const slider = timeline(card);
+  const clientX = (index + 0.5) * slider.clientWidth / slider.children.length;
+  slider.dispatchEvent({ type: 'pointerdown', pointerId: 1, isPrimary: true, button: 0, clientX });
+}
+
+function pressSliderKey(card, key) {
+  timeline(card).dispatchEvent({ type: 'keydown', key, preventDefault() {} });
 }
 
 function activeFrameIndex(card) {
@@ -1379,10 +1430,9 @@ test('keeps old layers visible and commits only the newest overlapping same-laye
   assert.equal(card._radarLayers.length, 7);
   assert.ok(originalLayers.every((layer) => !card._map.layers.includes(layer)));
   assert.equal(card._map.layers.length, 8, 'one basemap plus seven current forecast frames');
-  assert.equal(card._layerSwitcher.button.title, 'Weather layer: Chance of rain · daily');
+  assert.equal(card._layerSwitcher.button.title, 'Weather layer · Chance of rain · daily');
   assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /Chance of rain · daily/);
-  assert.ok(timeline(card).children.every((dot) => /(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/
-    .test(dot.getAttribute('aria-label'))), 'the committed daily product owns timeline formatting');
+  assert.match(timeline(card).getAttribute('aria-valuetext'), /(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/, 'the committed daily product owns timeline formatting');
   assert.equal(harness.scheduler.activeTimeoutDelays().filter((delay) => delay === 500).length, 1);
 
   setConnected(card, false);
@@ -1552,7 +1602,7 @@ test('rolls a failed product switch back without mislabelling the previous radar
   const originalMapLayers = [...card._map.layers];
   const originalTimeline = timeline(card).children.map((dot) => ({
     className: dot.className,
-    label: dot.getAttribute('aria-label'),
+    hidden: dot.getAttribute('aria-hidden'),
   }));
   const originalTimeLabel = card.shadowRoot.getElementById('time-label').textContent;
   const originalTileLayerExtend = harness.sandbox.__leafletTestDouble.TileLayer.extend;
@@ -1582,10 +1632,10 @@ test('rolls a failed product switch back without mislabelling the previous radar
   assert.equal(card._map.hasLayer(partiallyAddedLayer), false);
   assert.deepEqual(timeline(card).children.map((dot) => ({
     className: dot.className,
-    label: dot.getAttribute('aria-label'),
+    hidden: dot.getAttribute('aria-hidden'),
   })), originalTimeline);
   assert.equal(card.shadowRoot.getElementById('time-label').textContent, originalTimeLabel);
-  assert.equal(card._layerSwitcher.button.title, 'Weather layer: Rain reflectivity');
+  assert.equal(card._layerSwitcher.button.title, 'Weather layer · Rain reflectivity');
   assert.equal(reflectivityOption.getAttribute('aria-pressed'), 'true');
   assert.equal(forecastOption.getAttribute('aria-pressed'), 'false');
   assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /Rain reflectivity/);
@@ -1616,7 +1666,7 @@ test('rolls A-to-B-pending then C-failed back to the committed A product', async
 
   const committedTimestamps = [...card._timestamps];
   const committedCoverageLayer = card._radarCoverageLayer;
-  const committedTimelineLabels = timeline(card).children.map((dot) => dot.getAttribute('aria-label'));
+  const committedTimelineLabels = timeline(card).getAttribute('aria-valuetext');
   deferDailyProbes = true;
   const switchToB = card._setLayer('forecast_rain_chance_daily');
   await flushUntil(() => pendingDailyProbeResolutions.length === 2, 'B boundary probes did not start');
@@ -1650,10 +1700,10 @@ test('rolls A-to-B-pending then C-failed back to the committed A product', async
   assert.equal(JSON.stringify(card._timestamps), JSON.stringify(committedTimestamps));
   assert.equal(card._radarCoverageLayer, committedCoverageLayer);
   assert.equal(card._map.hasLayer(partiallyAddedCLayer), false);
-  assert.equal(card._layerSwitcher.button.title, 'Weather layer: Rain reflectivity');
+  assert.equal(card._layerSwitcher.button.title, 'Weather layer · Rain reflectivity');
   assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /Rain reflectivity/);
   assert.deepEqual(
-    timeline(card).children.map((dot) => dot.getAttribute('aria-label')),
+    timeline(card).getAttribute('aria-valuetext'),
     committedTimelineLabels,
     'the timeline remains formatted for committed observed radar data',
   );
@@ -1666,7 +1716,7 @@ test('rolls A-to-B-pending then C-failed back to the committed A product', async
   assert.ok(card._radarLayers.every((layer, index) => layer === rebuiltCommittedLayers[index]),
     'the stale B completion cannot replace committed A');
   assert.equal(card._radarCoverageLayer, committedCoverageLayer);
-  assert.equal(card._layerSwitcher.button.title, 'Weather layer: Rain reflectivity');
+  assert.equal(card._layerSwitcher.button.title, 'Weather layer · Rain reflectivity');
 
   setConnected(card, false);
   assert.equal(card._committedRadarLayerKey, null);
@@ -1731,7 +1781,7 @@ test('cleans up a partial map failure and recovers on a later hass update', asyn
   card.hass = issueHass();
 
   await flushUntil(
-    () => card.shadowRoot.getElementById('loading')?.innerHTML.includes('Failed to load BOM weather data'),
+    () => card.shadowRoot.getElementById('loading')?.innerHTML.includes('Could not load the weather map'),
     'initialization failure was not rendered',
   );
 
@@ -1876,7 +1926,7 @@ for (const interrupt of ['pause', 'scrub']) {
     harness.scheduler.runNextTimeout(500);
     const button = card.shadowRoot.getElementById('play-btn');
     if (interrupt === 'pause') button.click();
-    else timeline(card).children[1].click();
+    else scrubToFrame(card, 1);
     assert.equal(card._playing, false);
     assert.equal(activeFrameIndex(card), 1);
     button.click();
@@ -1972,7 +2022,7 @@ test('manual Play during a delayed paused refresh leaves exactly one working ani
   setConnected(card, false);
 });
 
-test('editor round-trips startup playback and omits the default from saved YAML', () => {
+test('editor round-trips startup playback and keeps an explicit Loop choice', () => {
   const harness = createHarness();
   const editor = new harness.Editor();
   editor.hass = issueHass();
@@ -1985,14 +2035,46 @@ test('editor round-trips startup playback and omits the default from saved YAML'
     const select = editor.shadowRoot.getElementById('startup_playback');
     select.value = preference;
     select.dispatchEvent({ type: 'change', target: select });
-    assert.equal(config.startup_playback, preference === 'loop' ? undefined : preference);
-    assert.equal(Object.hasOwn(config, 'startup_playback'), preference !== 'loop');
+    // Choosing Loop over a saved mode is explicit, so reduced motion no longer overrides it.
+    assert.equal(config.startup_playback, preference);
     assert.equal(config.frame_delay, 500);
     assert.equal(config.restart_delay, 1500);
     assert.equal(config.frame_count, 9);
     editor.setConfig(config);
     assert.equal(editor.shadowRoot.getElementById('startup_playback').value, preference);
   }
+});
+
+test('editor leaves an unset startup playback omitted so reduced motion can apply', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  editor.hass = issueHass();
+  editor.setConfig(issueConfig());
+  assert.match(editor.shadowRoot.innerHTML, /Plays continuously unless your device uses reduced motion/);
+  let config;
+  editor.addEventListener('config-changed', event => { config = event.detail.config; });
+  const delay = editor.shadowRoot.getElementById('frame_delay');
+  delay.value = '700';
+  delay.dispatchEvent({ type: 'change', target: delay });
+  assert.equal(config.frame_delay, 700);
+  assert.equal(Object.hasOwn(config, 'startup_playback'), false);
+  editor.setConfig(config);
+  const start = editor.shadowRoot.getElementById('startup_playback');
+  assert.equal(start.value, '');
+  for (const mode of ['loop', 'once', 'paused', '']) {
+    start.value = mode;
+    start.dispatchEvent({ type: 'change', target: start });
+    assert.equal(config.startup_playback, mode || undefined);
+  }
+  const playback = () => editor.shadowRoot.getElementById('startup_playback');
+  assert.equal(playback().value, '');
+  playback().value = 'loop';
+  playback().dispatchEvent({ type: 'change' });
+  assert.equal(config.startup_playback, 'loop');
+  editor.setConfig(config);
+  playback().value = '';
+  playback().dispatchEvent({ type: 'change' });
+  assert.equal(Object.hasOwn(config, 'startup_playback'), false);
 });
 
 test('applies restart_delay after displaying the final animation frame', async () => {
@@ -2639,7 +2721,7 @@ test('layer menu supports keyboard dismissal and focus return without the colour
   setConnected(card, false);
 });
 
-test('playback and frame buttons expose their current state', async () => {
+test('playback button and scrubber expose their current state', async () => {
   const harness = createHarness();
   const card = await initializeCard(harness, issueConfig());
   const button = card.shadowRoot.getElementById('play-btn');
@@ -2647,10 +2729,12 @@ test('playback and frame buttons expose their current state', async () => {
   assert.equal(button.getAttribute('aria-label'), 'Play animation');
   button.click();
   assert.equal(button.getAttribute('aria-label'), 'Pause animation');
-  timeline(card).children[0].click();
+  scrubToFrame(card, 0);
   assert.equal(button.getAttribute('aria-label'), 'Play animation');
-  assert.equal(timeline(card).children[0].getAttribute('aria-pressed'), 'true');
-  assert.ok(timeline(card).children.slice(1).every(dot => dot.getAttribute('aria-pressed') === 'false'));
+  assert.equal(timeline(card).getAttribute('role'), 'slider');
+  assert.equal(timeline(card).getAttribute('tabindex'), '0');
+  assert.equal(timeline(card).getAttribute('aria-valuenow'), '1');
+  assert.ok(timeline(card).children.every(dot => dot.localName === 'span' && dot.getAttribute('aria-hidden') === 'true'));
   setConnected(card, false);
 });
 
@@ -3165,7 +3249,7 @@ test('keyboard focus on playback, frames or map credits reveals and holds all ch
   const link = harness.document.createElement('a');
   credits.appendChild(link);
   map.appendChild(credits);
-  for (const control of [card.shadowRoot.getElementById('play-btn'), timeline(card).children[0], link]) {
+  for (const control of [card.shadowRoot.getElementById('play-btn'), timeline(card), link]) {
     harness.scheduler.runNextTimeout(10_000);
     assert.equal(content.classList.contains('is-idle'), true);
     control.focusVisible = true;
@@ -3248,7 +3332,7 @@ test('auto-hide never starts during unresolved loading or an initialization erro
     const loading = card.shadowRoot.getElementById('loading');
     assert.ok(loading);
     assert.equal(loading.classList.contains('hidden'), false);
-    if (options.tileLayerThrows) assert.match(loading.innerHTML, /Failed to load/);
+    if (options.tileLayerThrows) assert.match(loading.innerHTML, /Could not load/);
     setConnected(card, false);
   }
 });
@@ -3648,7 +3732,7 @@ test('locked recenter preserves custom starting centre and playback and layer co
   let destination;
   card._map.panTo = center => { destination = Array.from(center); };
   const recenter = card.shadowRoot.querySelector('.bom-recenter-button');
-  assert.equal(recenter.getAttribute('aria-label'), 'Recenter to starting location');
+  assert.equal(recenter.getAttribute('aria-label'), 'Return to starting location');
   recenter.click();
   assert.deepEqual(destination, [-32, 150]);
   card.shadowRoot.getElementById('play-btn').click();
@@ -3670,7 +3754,7 @@ test('selected radar centres the map and recenter control while keeping the home
   assert.ok(homeMarker, 'Home Assistant home marker remains present');
   assert.deepEqual(Array.from(homeMarker.latlng), [-27.55, 153.08]);
   const recenter = card.shadowRoot.querySelector('.bom-recenter-button');
-  assert.equal(recenter.getAttribute('aria-label'), `Recenter to ${station.name}`);
+  assert.equal(recenter.getAttribute('aria-label'), `Centre on ${station.name}`);
   let destination;
   card._map.panTo = center => { destination = Array.from(center); };
   recenter.click();
@@ -3743,7 +3827,7 @@ test('range rings default off, require a station, and disappear below zoom six',
   const defaultCard = await initializeCard(harness, issueConfig({ radar_station: '4' }));
   assert.equal(defaultCard._config.show_range_rings, false);
   assert.deepEqual(ringRadii(defaultCard), []);
-  assert.match(stationLabel(defaultCard), />Newcastle · national mosaic</, 'the selected radar is marked without rings');
+  assert.match(stationLabel(defaultCard), />Newcastle · National map</, 'the selected radar is marked without rings');
   setConnected(defaultCard, false);
 
   const noStation = await initializeCard(harness, issueConfig({ show_range_rings: true }));
@@ -3769,7 +3853,7 @@ test('retired and unknown radar ids open at the configured centre or home instea
 
   const unknown = await initializeCard(harness, issueConfig({ radar_station: 'unknown' }));
   assert.deepEqual(Array.from(unknown._map.options.center), [-27.55, 153.08], 'falls back to the home location');
-  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /Radar ID unknown is not in BOM's current radar list/);
+  assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /BOM does not list this station/);
   const warnings = harness.consoleMessages.warn.length;
   unknown.setConfig(issueConfig({ radar_station: 'unknown', zoom_level: 8 }));
   assert.equal(harness.consoleMessages.warn.length, warnings, 'repeated editor previews do not repeat the warning');
@@ -3782,15 +3866,15 @@ test('editor explains a retired radar and keeps custom coordinates editable', ()
   editor.setConfig(issueConfig({ radar_station: 15, center_latitude: -20.7, center_longitude: 116.9 }));
   const html = editor.shadowRoot.innerHTML;
   assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Dampier (retired)');
-  assert.match(html, /id="radar-station-warning" role="status">BOM has retired the Dampier radar \(replaced by Karratha\)\. This card opens at your custom centre or home location until you choose another radar\./);
+  assert.match(html, /id="radar-station-warning" role="status">BOM has retired the Dampier radar \(replaced by Karratha\)\. The map uses your coordinates or home location\./);
   assert.match(html, /aria-describedby="radar-station-warning radar-station-help"/);
   assert.doesNotMatch(html, /id="center_latitude" disabled/);
   assert.doesNotMatch(html, /id="show_range_rings"/, 'rings need a current radar');
   assert.equal(searchRadarStations('dampier', RADAR_STATIONS).length, 0, 'Dampier is no longer offered');
 
   editor.setConfig(issueConfig({ radar_station: '999' }));
-  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Unknown radar (999)');
-  assert.match(editor.shadowRoot.innerHTML, /Radar ID 999 is not in BOM&#39;s current radar list\./);
+  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Unknown station');
+  assert.match(editor.shadowRoot.innerHTML, /BOM does not list this station\./);
 
   editor.setConfig(issueConfig({ radar_station: '4' }));
   assert.doesNotMatch(editor.shadowRoot.innerHTML, /radar-station-warning/);
@@ -3823,7 +3907,7 @@ test('an existing dashboard without radar options behaves exactly as before', as
   assert.equal(card._radarRangeLayer, null);
   assert.deepEqual(Array.from(card._map.options.center), [-27.55, 153.08]);
   assert.equal(harness.leafletState.circles.length, 0);
-  assert.equal(card.shadowRoot.querySelector('.bom-recenter-button').getAttribute('aria-label'), 'Recenter to home location');
+  assert.equal(card.shadowRoot.querySelector('.bom-recenter-button').getAttribute('aria-label'), 'Return to home location');
   setConnected(card, false);
 });
 
@@ -3835,7 +3919,7 @@ test('editor preserves custom centre when switching away from a selected radar',
   editor.setConfig(issueConfig({ radar_station: '4', center_latitude: -31.5, center_longitude: 150.5, show_range_rings: true }));
   const radar = editor.shadowRoot.getElementById('radar_station');
   const rings = editor.shadowRoot.getElementById('show_range_rings');
-  assert.equal(radar.value, 'Newcastle · NSW');
+  assert.equal(radar.value, 'Newcastle');
   assert.equal(rings.checked, true);
   editor._chooseRadarStation('');
   const config = emitted.at(-1);
@@ -4008,7 +4092,7 @@ test('losing the network keeps the previous frames with their actual time and ag
   assert.equal(timeLabel(card), originalLabel, 'the time label never advances over old imagery');
   assert.equal(card._radarLayers[card._currentFrame].opacity, 0.7);
   assert.equal(radarStatus(card).dataset.state, 'stale');
-  assert.match(radarStatus(card).textContent, /^Not updated · (2\d|3\d) min old$/);
+  assert.match(radarStatus(card).textContent, /^No new picture from BOM · (2\d|3\d) min old$/);
   assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-stale-radar'), true);
   assert.ok(harness.scheduler.activeTimeoutDelays().some((delay) => delay === 500 || delay === 1500),
     'playback of the retained frames continues');
@@ -4067,15 +4151,14 @@ test('one failed visible tile keeps its frame off screen and out of playback', a
   assert.equal(card._radarLayers[newest].opacity, 0);
   const dots = timeline(card).children;
   assert.ok(dots[newest].classList.contains('unavailable'));
-  assert.equal(dots[newest].getAttribute('aria-disabled'), 'true');
-  assert.match(dots[newest].getAttribute('aria-label'), / unavailable$/);
   assert.equal(radarStatus(card).dataset.state, 'stale', 'the newest observation is missing, so data is not current');
-  assert.match(radarStatus(card).textContent, /^Not updated · \d+ min old$/);
+  assert.match(radarStatus(card).textContent, /^No new picture from BOM · \d+ min old$/);
   const labelBefore = timeLabel(card);
-  dots[newest].click();
+  scrubToFrame(card, newest);
   assert.equal(card._currentFrame, newest - 1, 'an unavailable frame cannot be selected');
   assert.equal(timeLabel(card), labelBefore);
-  assert.equal(card._playing, true, 'ignored clicks do not pause playback');
+  assert.equal(card._playing, false, 'scrubbing to the nearest ready frame pauses playback');
+  card.shadowRoot.getElementById('play-btn').click();
 
   const visited = new Set();
   for (let step = 0; step < 20; step += 1) {
@@ -4148,7 +4231,7 @@ function assertShowsProduct(card, layerKey) {
   assert.equal(card._config.layer, layerKey, 'selected product');
   assert.equal(card._committedRadarLayerKey, layerKey, 'displayed product');
   assert.ok(card._radarLayers.every((layer) => layer.getTileUrl({ z: 0, x: 1, y: 0 }).includes(id)), 'displayed imagery');
-  assert.equal(card._layerSwitcher.button.title, `Weather layer: ${name}`);
+  assert.equal(card._layerSwitcher.button.title, `Weather layer · ${name}`);
   const pressed = card._layerSwitcher.panel.querySelectorAll('.bom-layer-option')
     .filter((option) => option.getAttribute('aria-pressed') === 'true')
     .map((option) => option.dataset.layer);
@@ -4331,8 +4414,12 @@ test('startup without usable imagery shows an unavailable state and the next ref
   await flushUntil(() => card.shadowRoot.getElementById('loading')?.classList.contains('hidden'));
 
   assert.equal(radarStatus(card).dataset.state, 'unavailable');
-  assert.equal(radarStatus(card).textContent, 'BOM imagery unavailable · retrying');
+  assert.equal(radarStatus(card).textContent, 'Weather map unavailable · retrying');
   assert.equal(timeLabel(card), '--:--');
+  const play = card.shadowRoot.getElementById('play-btn');
+  assert.equal(play.disabled, true);
+  play.click();
+  assert.equal(card._playing, true, 'disabled Play preserves startup preference');
   assert.equal(timeline(card).children.length, 0);
   assert.equal(radarFrameLayers(card).length, 0, 'no transparent placeholders are left on the map');
   assert.equal(harness.scheduler.intervals.size, 1, 'the regular refresh remains scheduled');
@@ -4343,6 +4430,7 @@ test('startup without usable imagery shows an unavailable state and the next ref
   assert.equal(timeline(card).children.length, 9);
   assert.notEqual(timeLabel(card), '--:--');
   assert.equal(radarStatus(card), null);
+  assert.equal(play.disabled, false);
   assert.ok(harness.scheduler.activeTimeoutDelays().includes(500), 'playback starts once imagery arrives');
   setConnected(card, false);
 });
@@ -4386,36 +4474,20 @@ test('a loading timeline frame cannot be selected by mouse or keyboard until its
   const dots = timeline(card).children;
   const labelBefore = timeLabel(card);
   assert.ok(dots[0].classList.contains('pending'));
-  assert.equal(dots[0].getAttribute('aria-disabled'), 'true');
-  assert.match(dots[0].getAttribute('aria-label'), / loading$/);
-  assert.equal(dots[0].disabled, undefined, 'the dot stays focusable while its frame loads');
-  assert.equal(dots[newest].getAttribute('aria-disabled'), 'false');
-
-  const assertIgnored = (how) => {
-    assert.equal(card._currentFrame, newest, `${how}: the loading frame is not selected`);
-    assert.equal(card._radarLayers[newest].opacity, 0.7, `${how}: the ready frame stays on screen`);
-    assert.equal(card._radarLayers[0].opacity, 0, `${how}: the loading frame stays hidden`);
-    assert.equal(timeLabel(card), labelBefore);
-    assert.equal(card._playing, true, `${how}: an ignored selection does not pause playback`);
-    assert.ok(harness.scheduler.activeTimeoutDelays().includes(500), `${how}: playback keeps its timer`);
-  };
-  dots[0].click();
-  assertIgnored('mouse');
-  // Enter or Space on a focused button dispatches the same click.
-  dots[0].focus();
-  dots[0].click();
-  assertIgnored('keyboard');
+  scrubToFrame(card, 0);
+  assert.equal(card._currentFrame, newest, 'a pending frame snaps to the nearest usable frame');
+  assert.equal(timeLabel(card), labelBefore);
+  assert.equal(card._playing, false);
+  pressSliderKey(card, 'Home');
+  assert.equal(card._currentFrame, newest);
   card._showFrame(0);
-  assertIgnored('direct selection');
+  assert.equal(card._currentFrame, newest);
 
   held.filter(({ url }) => url.includes(`time=${card._timestamps[0]}`)).forEach(({ resolve }) => resolve(true));
-  await flushUntil(() => dots[0].getAttribute('aria-disabled') === 'false', 'the dot was not re-enabled');
-  assert.equal(dots[0].classList.contains('pending'), false);
-  assert.match(dots[0].getAttribute('aria-label'), /^Show /);
-  assert.equal(card.shadowRoot.activeElement, dots[0], 'keyboard focus stays on the dot');
-  assert.ok(dots[1].classList.contains('pending'), 'frames still loading stay disabled');
-
-  dots[0].click();
+  await flushUntil(() => !dots[0].classList.contains('pending'), 'the first segment did not become ready');
+  assert.equal(card.shadowRoot.activeElement, timeline(card), 'the slider keeps focus');
+  assert.ok(dots[1].classList.contains('pending'));
+  pressSliderKey(card, 'Home');
   assert.equal(card._currentFrame, 0);
   assert.equal(card._radarLayers[0].opacity, 0.7);
   assert.equal(card._radarLayers[newest].opacity, 0);
@@ -4452,11 +4524,11 @@ test('a failed tile kept just offscreen after a pan does not hold a complete fra
   assert.equal(failed?.current, true, 'the failed tile is retained just offscreen');
   assert.equal(failed.el.dataset.bomTile, 'failed');
   assert.equal(harness.tileRequests.length, requestsBefore, 'no tile is requested again');
-  await flushUntil(() => dots[newest].getAttribute('aria-disabled') === 'false', 'the complete frame stayed unavailable');
+  await flushUntil(() => !dots[newest].classList.contains('unavailable'), 'the complete frame stayed unavailable');
   assert.equal(card._radarLayers[newest].getBomFrameState(), 'ready');
   assert.equal(dots[newest].classList.contains('unavailable'), false);
   assert.equal(radarStatus(card), null, 'the newest observation covers the view, so data is current');
-  dots[newest].click();
+  scrubToFrame(card, newest);
   assert.equal(card._currentFrame, newest);
   assert.equal(card._radarLayers[newest].opacity, 0.7);
 
@@ -4540,6 +4612,7 @@ function createStationApi() {
     manifestRequests: 0,
     manifestPaths: [],
     imageRequests: [],
+    signals: new Map(),
     missing: false,
     offline: false,
     components: ['bom_radar_station'],
@@ -4585,7 +4658,12 @@ function createStationApi() {
       if (api.offline) throw new TypeError('Failed to fetch');
       return JSON.parse(JSON.stringify(api.manifest(productId)));
     },
-    async fetchWithAuth(path) {
+    async fetchWithAuth(path, options) {
+      api.signals.set(path, options.signal);
+      if (path.endsWith('/manifest')) {
+        const value = await this.callApi('GET', path.slice(5));
+        return { ok: true, json: async () => value };
+      }
       api.imageRequests.push(path);
       const gate = api.imageGate?.(path);
       if (gate) await gate;
@@ -4650,7 +4728,7 @@ test('fresh station imagery shows BOM\'s square product with its issued times in
   assert.equal(card._currentFrame, 8);
   assert.deepEqual(card._timestamps, api.frames.map((frame) => frame.time));
   assert.equal(timeLabel(card), localTime(api.frames.at(-1).time), 'the label is the issued time of the shown frame');
-  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle 128 km · classic radar</);
+  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle<\/span> <span>128 km · Classic radar</);
   assert.equal(radarFrameLayers(card).length, 0, 'no mosaic tiles are downloaded while the station is current');
   assert.equal(radarStatus(card), null);
   const newcastle = getRadarStation('4');
@@ -4680,6 +4758,10 @@ test('a stale station feed keeps its last frame while the mosaic loads, labels t
   const api = createStationApi();
   const card = await initializeStationCard(harness, api, stationConfig());
   const stationLabel = timeLabel(card);
+  const map = card.shadowRoot.getElementById('map');
+  assert.equal(map.inert, true);
+  assert.equal(map.getAttribute('aria-hidden'), 'true');
+  stationScene(card).focus();
 
   setClockOffset(harness, 20 * 60_000);
   holdTiles = true;
@@ -4695,10 +4777,14 @@ test('a stale station feed keeps its last frame while the mosaic loads, labels t
   await fallback;
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(stationScene(card).hidden, true);
+  assert.equal(map.inert, false);
+  assert.equal(map.getAttribute('aria-hidden'), 'false');
+  assert.equal(card.shadowRoot.activeElement, map);
   assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('is-station'), false);
   assert.equal(stationScene(card).querySelectorAll('.station-frame').length, 0, 'station frames are released');
   assert.equal(radarStatus(card).dataset.state, 'fallback');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
+  assert.ok(card.shadowRoot.querySelector('.card-content').classList.contains('has-fallback-radar'), 'the status replaces the map station label');
   assert.doesNotMatch(card.shadowRoot.querySelector('.layer-badge')?.innerHTML ?? '', /station radar/);
 
   // Frames that fail to decode cannot bring the station back, and older
@@ -4714,9 +4800,12 @@ test('a stale station feed keeps its last frame while the mosaic loads, labels t
   api.corrupt.clear();
   await card._refreshStation();
   assert.equal(card._committedSource, 'station');
+  assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-fallback-radar'), false);
   assert.equal(stationScene(card).hidden, false);
   assert.equal(radarStatus(card), null);
   assert.equal(timeLabel(card), localTime(api.frames.at(-1).time));
+  assert.equal(map.inert, true);
+  assert.equal(card.shadowRoot.activeElement, card.shadowRoot.getElementById('play-btn'));
   setConnected(card, false);
 });
 
@@ -4736,7 +4825,7 @@ test('when the station is stale and the mosaic cannot load, the station frame st
   assert.equal(stationScene(card).hidden, false);
   assert.equal(timeLabel(card), stationLabel);
   assert.equal(radarStatus(card).dataset.state, 'stale');
-  assert.match(radarStatus(card).textContent, /^Not updated · 2\d min old$/);
+  assert.match(radarStatus(card).textContent, /^No new picture from BOM · 2\d min old$/);
   setConnected(card, false);
 });
 
@@ -4777,7 +4866,7 @@ test('a station frame shown in place of a failed newest frame gives way to the m
   setClockOffset(harness, 8 * 60_000);
   await card._refreshStation();
   assert.equal(card._committedSource, 'mosaic');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
   setConnected(card, false);
 });
 
@@ -4886,7 +4975,7 @@ test('without the integration, classic radar loads straight from BOM with a 45-m
   assert.equal(card._timestamps.length, 9, 'the 45 minutes BOM keeps on its pages');
   assert.equal(timeline(card).children.length, 9);
   assert.deepEqual(frameSpacingHours(card), [5 / 60]);
-  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle 128 km · classic radar</);
+  assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Newcastle<\/span> <span>128 km · Classic radar</);
   assert.equal(radarStatus(card), null);
 
   const scene = stationScene(card);
@@ -4913,6 +5002,32 @@ test('without the integration, classic radar loads straight from BOM with a 45-m
   setConnected(card, false);
 });
 
+test('classic radar loads on an older browser without AbortSignal.any, with and without the integration', async () => {
+  const native = AbortSignal.any;
+  AbortSignal.any = undefined;
+  try {
+    const site = createClassicSite();
+    const direct = new site.harness.Card();
+    direct.setConfig(stationConfig());
+    direct.hass = withoutIntegration().decorate(issueHass());
+    setConnected(direct, true);
+    await flushLong(() => direct._committedSource === 'station', 'classic radar did not start from BOM');
+    assert.equal(radarStatus(direct), null);
+    setConnected(direct, false);
+
+    const harness = createHarness();
+    const card = new harness.Card();
+    card.setConfig(stationConfig());
+    card.hass = createStationApi().decorate(issueHass());
+    setConnected(card, true);
+    await flushLong(() => card._committedSource === 'station', 'classic radar did not start from the integration');
+    assert.equal(card._stationScene.source, 'integration');
+    setConnected(card, false);
+  } finally {
+    AbortSignal.any = native;
+  }
+});
+
 test('without the integration and with BOM\'s classic pages unreachable, the card shows the labelled national mosaic', async () => {
   const site = createClassicSite({ reachable: false });
   const api = withoutIntegration();
@@ -4921,8 +5036,8 @@ test('without the integration and with BOM\'s classic pages unreachable, the car
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(radarFrameLayers(card).length, 9);
   assert.equal(radarStatus(card).dataset.state, 'fallback');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
-  assert.match(stationLabel(card), />Newcastle · national mosaic</, 'the mosaic is centred on and labelled for Newcastle');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
+  assert.match(stationLabel(card), />Newcastle · National map</, 'the mosaic is centred on and labelled for Newcastle');
   assert.equal(api.manifestRequests, 0);
 
   // BOM's pages come back: the next search finds the station and the card returns to it.
@@ -4959,6 +5074,57 @@ test('an integration that cannot supply a product gives way to BOM\'s pages, and
   assert.equal(card._committedSource, 'station');
   setConnected(card, false);
 });
+
+for (const target of ['direct', 'integration', 'failed integration']) {
+  test(`the previous classic radar stays visible while switching to ${target}`, async () => {
+    const { harness } = createClassicSite();
+    const api = target === 'direct' ? createStationApi() : withoutIntegration();
+    const card = await initializeStationCard(harness, api, stationConfig());
+    const oldScene = stationScene(card);
+    const oldLayers = card._radarLayers;
+    const heldFrames = [];
+    const heldTiles = [];
+    api.components = target === 'direct' ? [] : ['bom_radar_station'];
+    card.hass = api.decorate(issueHass());
+    const hold = () => new Promise(resolve => heldFrames.push(resolve));
+    api.imageGate = (path) => path.includes('/frames/') ? hold() : null;
+    if (target === 'failed integration') api.frames.forEach(frame => api.corrupt.add(frame.id));
+    harness.document.tileResponder = (url) => {
+      if (url.startsWith(CLASSIC_SITE)) {
+        return url.includes('/radar/') ? hold() : { width: 512, height: 512 };
+      }
+      return new Promise(resolve => heldTiles.push(resolve));
+    };
+    const refresh = card._refreshStation();
+    await flushLong(() => heldFrames.length === 9, 'replacement frames did not start');
+    assert.equal(stationScene(card), oldScene);
+    assert.equal(card._radarLayers, oldLayers);
+    assert.equal(oldScene.hidden, false);
+    runAnimationStep(harness);
+    assert.equal(oldScene.querySelectorAll('.station-frame').filter(f => f.style.opacity === '1').length, 1);
+    assert.equal(card.shadowRoot.querySelectorAll('.station-scene').filter(scene => !scene.hidden).length, 1);
+    heldFrames.forEach(resolve => resolve({ width: 512, height: 512 }));
+    if (target === 'failed integration') {
+      await flushLong(() => heldTiles.length === 18, 'fallback mosaic was not requested');
+      assert.equal(card._radarLayers, oldLayers);
+      assert.equal(oldScene.hidden, false);
+      assert.equal(card.shadowRoot.querySelectorAll('.station-scene').length, 1);
+      heldTiles.forEach(resolve => resolve(true));
+      await refresh;
+      assert.equal(card._committedSource, 'mosaic');
+      assert.equal(oldScene.hidden, true);
+    } else {
+      await refresh;
+      assert.equal(card._stationScene.source, target);
+      assert.notEqual(stationScene(card), oldScene);
+      assert.equal(oldScene.parentNode, null);
+      assert.equal(card.shadowRoot.querySelectorAll('.station-scene').length, 1);
+      assert.equal(stationScene(card).hidden, false);
+    }
+    setConnected(card, false);
+    assert.equal(harness.document.objectUrls.size, 0);
+  });
+}
 
 test('two cards showing the same station product download each image once', async () => {
   const harness = createHarness();
@@ -5016,10 +5182,10 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   editor.setConfig(issueConfig({ station_product: 'IDR043' }));
   const html = editor.shadowRoot.innerHTML;
   assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, true);
-  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
+  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle');
   assert.equal(editor.shadowRoot.getElementById('station_range').value, '128');
   assert.match(html, /<option value="64" >64 km<\/option>\s*<option value="128" selected>128 km<\/option>\s*<option value="256" >256 km<\/option>\s*<option value="512" >512 km<\/option>/);
-  assert.match(html, /id="radar-station-help">BOM&apos;s classic picture of one radar, with its range rings and place names\. The loop starts at 45 minutes and grows while the dashboard stays open\. For the full loop straight away, add the <a href="https:\/\/github\.com\/AshtonAU\/bom-radar-card\/blob\/main\/companion\/README\.md" target="_blank" rel="noreferrer">BOM Radar Station integration<\/a>\.</);
+  assert.match(html, /id="radar-station-help">For more pictures at startup, add the optional integration\. <a href="https:\/\/github\.com\/AshtonAU\/bom-radar-card\/blob\/main\/companion\/README\.md" target="_blank" rel="noreferrer">Set up the BOM Radar Station integration<\/a></);
   assert.doesNotMatch(html, /class="help-text editor-warning"/, 'classic radar without the integration is not a problem to warn about');
   assert.doesNotMatch(html, /id="center_latitude"/, 'centre coordinates belong to the national map');
   assert.doesNotMatch(html, /id="show_range_rings"/, 'station products carry their own range rings');
@@ -5033,11 +5199,11 @@ test('editor keeps a saved Newcastle 128 km config and switches between national
   chooseRadioView(editor, 'national');
   assert.equal(Object.hasOwn(emitted.at(-1), 'station_product'), false);
   assert.equal(emitted.at(-1).radar_station, '4', 'the national map stays centred on the station');
-  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle · NSW');
+  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Newcastle');
   assert.match(editor.shadowRoot.innerHTML, /id="show_range_rings"/);
   // The choice stays on offer, with or without the integration.
   assert.equal(editor.shadowRoot.getElementById('radar_view_national').checked, true);
-  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">Centres the national map on a radar\. For that radar&apos;s own picture, choose Classic radar\.</);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">Choose a radar, enter coordinates or leave blank for home\.</);
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR043', 'back to the centred radar at 128 km');
   assert.equal(Object.hasOwn(emitted.at(-1), 'radar_station'), false);
@@ -5063,14 +5229,14 @@ test('editor offers classic radar to everyone and says where its images come fro
   // Without the integration: one click, the radar nearest home, images from BOM's pages.
   chooseRadioView(editor, 'station');
   assert.equal(emitted.at(-1).station_product, 'IDR663');
-  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">BOM&apos;s classic picture of one radar, with its range rings and place names\. The loop starts at 45 minutes/);
-  assert.match(editor.shadowRoot.innerHTML, /add the <a [^>]+>BOM Radar Station integration<\/a>/);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">For more pictures at startup/);
+  assert.match(editor.shadowRoot.innerHTML, /<a [^>]+>Set up the BOM Radar Station integration<\/a>/);
   assert.match(editor.shadowRoot.innerHTML, /aria-describedby="radar-station-help"/);
   assert.doesNotMatch(editor.shadowRoot.innerHTML, /class="help-text editor-warning"/);
 
   // With the integration set up the same card says it uses it.
   editor.hass = stationEditorHass({}, async () => catalogueReply());
-  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">BOM&apos;s classic picture of one radar, with its range rings and place names, loaded through the BOM Radar Station integration\.</);
+  assert.match(editor.shadowRoot.innerHTML, /id="radar-station-help">The BOM Radar Station integration supplies the radar pictures\.</);
   assert.equal(emitted.at(-1).station_product, 'IDR663', 'the saved station is untouched');
 });
 
@@ -5107,17 +5273,17 @@ test('editor explains a saved product BOM does not offer and keeps it until chan
   editor.addEventListener('config-changed', (event) => emitted.push(event.detail.config));
   editor.setConfig(issueConfig({ station_product: 'IDR074' }));
   assert.equal(editor.shadowRoot.getElementById('radar_view_station').checked, true);
-  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Wyndham · WA');
+  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'Wyndham');
   assert.equal(editor.shadowRoot.getElementById('station_range').value, '64');
   assert.match(editor.shadowRoot.innerHTML, /<option value="64" selected>64 km · not offered<\/option>/);
-  assert.match(editor.shadowRoot.innerHTML, /id="station-warning" role="status">BOM doesn&#39;t publish a 64 km station product for Wyndham\./);
+  assert.match(editor.shadowRoot.innerHTML, /id="station-warning" role="status">BOM does not offer 64 km for Wyndham\./);
   const zoom = editor.shadowRoot.getElementById('show_zoom');
   zoom.dispatchEvent({ type: 'change', target: zoom });
   assert.equal(emitted.at(-1).station_product, 'IDR074');
 
   editor.setConfig(issueConfig({ station_product: 'IDR04I' }));
-  assert.equal(editor.shadowRoot.getElementById('radar_station').value, 'IDR04I');
-  assert.match(editor.shadowRoot.innerHTML, /IDR04I isn&#39;t one of BOM&#39;s standard station rain products/);
+  assert.equal(editor.shadowRoot.getElementById('radar_station').value, '');
+  assert.match(editor.shadowRoot.innerHTML, /This station and range are unavailable/);
 });
 
 test('editor shows live availability from the integration without changing saved choices', async () => {
@@ -5137,10 +5303,10 @@ test('editor shows live availability from the integration without changing saved
         publishing: { IDR043: '2026-11-21T07:14:00Z', IDR082: '2026-11-21T07:14:00Z' } };
     },
   };
-  await flushUntil(() => /isn&apos;t publishing|isn&#39;t publishing|isn't publishing/.test(editor.shadowRoot.innerHTML));
+  await flushUntil(() => /No current picture/.test(editor.shadowRoot.innerHTML));
   const html = editor.shadowRoot.innerHTML;
-  assert.match(html, /BOM isn&apos;t publishing Gympie \(Mount Kanigan\) 128 km right now\. Your choice is kept/);
-  assert.match(html, /<option value="128" selected>128 km · not publishing<\/option>/);
+  assert.match(html, /No current picture for Gympie \(Mount Kanigan\) · 128 km\. The card shows the National map/);
+  assert.match(html, /<option value="128" selected>128 km · unavailable<\/option>/);
   assert.match(html, /<option value="256" >256 km<\/option>/);
   assert.doesNotMatch(html, /station-install-help/);
   assert.equal(emitted.length, 0, 'availability never rewrites the saved product');
@@ -5158,12 +5324,12 @@ test('two cards on one server show different stations and ranges, each with its 
     'bom_radar_station/IDR043/manifest', 'bom_radar_station/IDR073/manifest', 'bom_radar_station/IDR712/manifest',
   ]);
   for (const [card, label, productId, station] of [
-    [newcastle, 'Newcastle 128 km · classic radar', 'IDR043', '4'],
-    [wyndham, 'Wyndham 128 km · classic radar', 'IDR073', '7'],
-    [sydney, 'Sydney (Terrey Hills) 256 km · classic radar', 'IDR712', '71'],
+    [newcastle, 'Newcastle 128 km · Classic radar', 'IDR043', '4'],
+    [wyndham, 'Wyndham 128 km · Classic radar', 'IDR073', '7'],
+    [sydney, 'Sydney (Terrey Hills) 256 km · Classic radar', 'IDR712', '71'],
   ]) {
     assert.equal(card._committedSource, 'station');
-    assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, new RegExp(`>${label.replace(/[()]/g, '\\$&')}<`));
+    assert.equal(card.shadowRoot.querySelector('.layer-badge').innerHTML.replace(/<[^>]+>/g, ''), label);
     const images = stationScene(card).querySelectorAll('img').map((image) => image.src);
     assert.ok(images.every(Boolean));
     const radar = getRadarStation(station);
@@ -5182,7 +5348,7 @@ test('a manifest describing another station or range is never shown', async () =
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(stationScene(card)?.querySelectorAll('.station-frame').length ?? 0, 0);
   assert.equal(api.imageRequests.length, 0, 'no images were requested for the mismatched product');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
   setConnected(card, false);
 });
 
@@ -5195,12 +5361,11 @@ test('a saved product BOM does not offer shows the labelled mosaic on that radar
   assert.equal(api.manifestRequests, 0);
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(radarStatus(card).dataset.state, 'fallback');
-  assert.equal(radarStatus(card).textContent, 'Wyndham 64 km not offered · national mosaic');
-  assert.match(radarStatus(card).title, /BOM doesn't publish a 64 km station product for Wyndham\./);
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nBOM does not offer 64 km for Wyndham.');
   const wyndham = getRadarStation('7');
   assert.deepEqual(Array.from(card._map.options.center), [wyndham.latitude, wyndham.longitude]);
-  assert.match(stationLabel(card), />Wyndham · national mosaic</);
-  assert.equal(harness.consoleMessages.warn.filter(([message]) => /64 km station product for Wyndham/.test(message)).length, 1);
+  assert.match(stationLabel(card), />Wyndham · National map</);
+  assert.equal(harness.consoleMessages.warn.filter(([message]) => /64 km for Wyndham/.test(message)).length, 1);
   setConnected(card, false);
 });
 
@@ -5211,7 +5376,7 @@ test('while the integration fetches a product for the first time the card says s
   api.frames = [];
   const card = await initializeStationCard(harness, api, stationConfig());
   assert.equal(card._committedSource, 'mosaic');
-  assert.equal(radarStatus(card).textContent, 'Loading Newcastle 128 km · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nLoading Newcastle · 128 km');
   assert.ok(harness.scheduler.activeTimeoutDelays().includes(10_000));
   api.status = 'ok';
   api.frames = stationFrames();
@@ -5228,13 +5393,12 @@ test('an older integration that only knows Newcastle asks to be updated instead 
   api.components = ['bom_radar_station'];
   api.errors.IDR713 = { error: 'Request failed', status_code: 404, body: '404: Not Found' };
   const card = await initializeStationCard(harness, api, stationConfig({ station_product: 'IDR713' }));
-  assert.equal(radarStatus(card).textContent, 'Update station integration · national mosaic');
-  assert.match(radarStatus(card).title, /does not offer Sydney \(Terrey Hills\) 128 km\. Update it/);
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nUpdate the BOM Radar Station integration for Sydney (Terrey Hills) · 128 km.');
   setConnected(card, false);
 
   api.errors.IDR713 = { error: 'Request failed', status_code: 404, body: { code: 'unknown_product' } };
   const unknown = await initializeStationCard(harness, api, stationConfig({ station_product: 'IDR713' }));
-  assert.equal(radarStatus(unknown).textContent, 'Sydney (Terrey Hills) 128 km not offered · national mosaic');
+  assert.equal(radarStatus(unknown).textContent, 'Classic radar unavailable · showing National map\nThe BOM Radar Station integration does not offer Sydney (Terrey Hills) · 128 km.');
   setConnected(unknown, false);
 });
 
@@ -5288,7 +5452,7 @@ test('a station card falls back to observed national radar, never its saved fore
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(card._committedRadarLayerKey, 'reflectivity');
   assert.deepEqual([...tileLayerIds(harness)], [BOM_LAYERS.reflectivity.id], 'no temperature forecast tiles are requested');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
   assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, />Rain reflectivity</);
   assert.equal(card.shadowRoot.querySelector('.legend-card').dataset.layer, 'reflectivity');
   assert.equal(card._currentFrame, 8, 'observations open on the newest frame');
@@ -5327,7 +5491,7 @@ test('a stale station feed falls back to observed radar even when a forecast lay
   await card._refreshStation();
   assert.equal(card._committedSource, 'mosaic');
   assert.equal(card._committedRadarLayerKey, 'reflectivity');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
   setConnected(card, false);
 });
 
@@ -5380,7 +5544,7 @@ test('a manifest that never answers cannot hold back startup, and its late reply
   harness.scheduler.runNextTimeout(8_000);
   await flushLong(() => isStarted(card), 'startup did not continue without the station');
   assert.equal(card._committedSource, 'mosaic');
-  assert.equal(radarStatus(card).textContent, 'Waiting for Newcastle 128 km · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nLoading Newcastle · 128 km');
   assert.deepEqual([...harness.scheduler.intervals.values()].map((timer) => timer.delay).sort((a, b) => a - b), [60_000, 300000]);
   assert.ok(card.shadowRoot.getElementById('timeline').children.length, 'playback works on the mosaic meanwhile');
 
@@ -5389,7 +5553,7 @@ test('a manifest that never answers cannot hold back startup, and its late reply
   assert.equal(api.manifestRequests, 1);
   harness.scheduler.runNextTimeout(30_000);
   await flushLong(() => card._stationRefreshInFlight === null, 'the attempt did not end at its deadline');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
 
   answerLate();
   await drainMicrotasks();
@@ -5429,11 +5593,11 @@ test('hung station overlays are abandoned and requested afresh, so the next poll
   await drainMicrotasks();
   harness.scheduler.runNextTimeout(8_000);
   await flushLong(() => isStarted(card));
-  assert.equal(radarStatus(card).textContent, 'Waiting for Newcastle 128 km · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nLoading Newcastle · 128 km');
 
   while (harness.scheduler.activeTimeoutDelays().includes(15_000)) harness.scheduler.runNextTimeout(15_000);
   await flushLong(() => card._stationRefreshInFlight === null, 'the overlay stage did not end at its deadline');
-  assert.equal(radarStatus(card).textContent, 'Newcastle 128 km unavailable · national mosaic');
+  assert.equal(radarStatus(card).textContent, 'Classic radar unavailable · showing National map\nWaiting for a new picture · Newcastle · 128 km');
   assert.equal(api.imageRequests.filter((path) => path.includes('/frames/')).length, 0);
 
   hang = false;
@@ -5505,7 +5669,7 @@ const catalogueReply = (overrides = {}) => ({
   schema: 1, checked: '2026-11-21T07:20:00Z', error: null,
   publishing: { IDR043: '2026-11-21T07:14:00Z', IDR082: '2026-11-21T07:14:00Z' }, ...overrides,
 });
-const notPublishing = /BOM isn&apos;t publishing Gympie \(Mount Kanigan\) 128 km right now/;
+const notPublishing = /No current picture for Gympie \(Mount Kanigan\) · 128 km/;
 
 test('editor keeps a catalogue reply across ordinary Home Assistant updates', async () => {
   const harness = createHarness();
@@ -5538,7 +5702,7 @@ test('editor asks the current connection again when the reply was for another', 
   requests[0].resolve(catalogueReply({ publishing: {} }));
   await flushUntil(() => requests.length === 2, 'the new connection was not asked');
   assert.equal(requests[1].connection, second);
-  assert.doesNotMatch(editor.shadowRoot.innerHTML, /not publishing/, 'the other connection\'s reply is not shown');
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /km · unavailable/, 'the other connection\'s reply is not shown');
   requests[1].resolve(catalogueReply());
   await flushUntil(() => notPublishing.test(editor.shadowRoot.innerHTML));
 });
@@ -5557,7 +5721,7 @@ test('editor treats a failed BOM listing as unknown availability, not every stat
   await flushUntil(() => harness.scheduler.activeTimeoutDelays().includes(60_000), 'no retry was scheduled');
   const html = editor.shadowRoot.innerHTML;
   assert.equal(calls, 1);
-  assert.doesNotMatch(html, /not publishing|isn&apos;t publishing/);
+  assert.doesNotMatch(html, /km · unavailable|No current picture/);
   assert.match(html, /<option value="128" selected>128 km<\/option>/);
 
   // A retry that is still unknown does not rebuild the editor under the user.
@@ -5571,7 +5735,7 @@ test('editor treats a failed BOM listing as unknown availability, not every stat
   harness.scheduler.runNextTimeout(60_000);
   await flushUntil(() => notPublishing.test(editor.shadowRoot.innerHTML), 'the retry did not update availability');
   assert.equal(calls, 3);
-  assert.match(editor.shadowRoot.innerHTML, /<option value="128" selected>128 km · not publishing<\/option>/);
+  assert.match(editor.shadowRoot.innerHTML, /<option value="128" selected>128 km · unavailable<\/option>/);
   assert.equal(harness.scheduler.activeTimeoutDelays().includes(60_000), false, 'known availability needs no retry');
   editor.disconnectedCallback();
 });
@@ -5626,7 +5790,7 @@ test('a zoom rebuild keeps the frame playback or a selection reached while it lo
 
   // Paused: a frame chosen while the rebuild loads stays chosen.
   finishRebuild = await zoomPastNative(7);
-  timeline(card).children[2].click();
+  scrubToFrame(card, 2);
   assert.equal(card._playing, false);
   await finishRebuild();
   assert.equal(card._currentFrame, 2, 'the selected frame survives the rebuild');
@@ -5786,11 +5950,11 @@ test('time labels follow the Home Assistant server zone and 12-hour preference',
     hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Australia/Perth',
   }).format(new Date(newest));
   assert.equal(timeLabel(card), expected);
-  assert.equal(timeline(card).children.at(-1).getAttribute('aria-label'), `Show ${expected}`);
+  assert.equal(timeline(card).getAttribute('aria-valuetext'), `${expected} · latest`);
   setConnected(card, false);
 });
 
-test('playback only rewrites the timeline dots whose state changed', async () => {
+test('playback leaves individual timeline segments out of the accessibility tree', async () => {
   const harness = createHarness();
   const card = await initializeCard(harness, issueConfig({ frame_count: 5 }));
   const dots = timeline(card).children;
@@ -5803,10 +5967,10 @@ test('playback only rewrites the timeline dots whose state changed', async () =>
     };
   });
 
-  // Frame 4 -> 0: only the two dots that change pressed state are written.
+  // Only the slider exposes the current value.
   runAnimationStep(harness);
   assert.equal(activeFrameIndex(card), 0);
-  assert.deepEqual(writes, [1, 0, 0, 0, 1]);
+  assert.deepEqual(writes, [0, 0, 0, 0, 0], 'segments stay hidden from assistive technology');
   setConnected(card, false);
 });
 
@@ -5958,7 +6122,7 @@ test('editor moves the loop length with the radar view and offers the longer cla
   assert.equal(Object.hasOwn(emitted.at(-1), 'frame_count'), false);
   assert.equal(frames().value, '');
   assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="18"/);
-  assert.match(editor.shadowRoot.innerHTML, /Blank plays 18 frames, about 90 minutes\. The most is 24, about two hours\./);
+  assert.match(editor.shadowRoot.innerHTML, /Leave blank for up to 90 min, or choose up to 24 frames \(2 hours\)\./);
 
   // The classic loop can be set to its two-hour maximum.
   frames().value = '24';
@@ -5984,7 +6148,7 @@ test('editor moves the loop length with the radar view and offers the longer cla
   editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713' });
   assert.equal(frames().value, '');
   assert.match(editor.shadowRoot.innerHTML, /id="frame_count" min="1" max="24" aria-describedby="frame-count-help" placeholder="18"/);
-  assert.match(editor.shadowRoot.innerHTML, /Starts at 9 frames and grows while the dashboard stays open\. Blank grows to 18, about 90 minutes; the most is 24\./);
+  assert.match(editor.shadowRoot.innerHTML, /Starts with up to 9 frames\. Leave blank for up to 90 min as the dashboard stays open\./);
   // A saved longer loop is shown as saved, and an unrelated edit keeps it.
   editor.setConfig({ type: 'custom:bom-radar-card', station_product: 'IDR713', frame_count: 18 });
   assert.equal(frames().value, '18');
@@ -5999,12 +6163,12 @@ test('the classic radar title is optional, like the national map title', async (
   const card = await initializeStationCard(harness, api, stationConfig({ show_layer_label: false }));
   assert.equal(card._committedSource, 'station');
   assert.equal(card.shadowRoot.querySelector('.layer-badge'), null, 'BOM prints the station and range on the picture');
-  assert.equal(stationScene(card).getAttribute('aria-label'), 'Newcastle 128 km BOM classic radar imagery');
+  assert.equal(stationScene(card).getAttribute('aria-label'), 'Classic radar · Newcastle · 128 km');
   assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-station-label-inset'), false);
 
   card.setConfig(stationConfig());
   await flushLong(() => card._committedSource === 'station' && Boolean(card.shadowRoot.querySelector('.station-badge')));
-  assert.match(card.shadowRoot.querySelector('.station-badge').innerHTML, />Newcastle 128 km · classic radar</);
+  assert.match(card.shadowRoot.querySelector('.station-badge').innerHTML, />Newcastle<\/span> <span>128 km · Classic radar</);
   setConnected(card, false);
 });
 
@@ -6055,7 +6219,7 @@ test('editor fits classic radar to the card by default and keeps a height someon
   assert.equal(Object.hasOwn(emitted.at(-1), 'map_height'), false);
   assert.equal(height().value, '');
   assert.match(editor.shadowRoot.innerHTML, /placeholder="Fits the radar" aria-describedby="map-height-help"/);
-  assert.match(editor.shadowRoot.innerHTML, /id="map-height-help">Leave blank to fit the radar picture to the card&apos;s width\.</);
+  assert.match(editor.shadowRoot.innerHTML, /id="map-height-help">Leave blank to fit the picture to the card width\. In a panel view it also fits the screen height\.</);
 
   // A height typed in is kept, and clearing it fits the picture again.
   height().value = '500';
@@ -6065,9 +6229,712 @@ test('editor fits classic radar to the card by default and keeps a height someon
   height().dispatchEvent({ type: 'change', target: height() });
   assert.equal(Object.hasOwn(emitted.at(-1), 'map_height'), false);
 
-  // Back on the national map the card returns to its 300 px default.
+  // The explicit national height is restored, even when it equals the default.
   chooseRadioView(editor, 'national');
-  assert.equal(Object.hasOwn(emitted.at(-1), 'map_height'), false);
+  assert.equal(emitted.at(-1).map_height, 300);
   assert.equal(height().value, '300');
   assert.doesNotMatch(editor.shadowRoot.innerHTML, /map-height-help/);
+});
+
+test('switching views restores the national centre and classic station, range and height independently', () => {
+  const harness = createHarness();
+  for (const radar of [{}, { radar_station: '4' }]) {
+    const editor = new harness.Editor();
+    let saved;
+    editor.addEventListener('config-changed', ({ detail }) => { saved = detail.config; editor.setConfig(saved); });
+    editor.setConfig(issueConfig({ ...radar, center_latitude: -27.5, center_longitude: 153, map_height: 550 }));
+    chooseRadioView(editor, 'station');
+    assert.equal(Object.hasOwn(saved, 'map_height'), false);
+    editor._chooseRadarStation('40');
+    changeRange(editor, 256);
+    const height = editor.shadowRoot.getElementById('map_height');
+    height.value = '480';
+    height.dispatchEvent({ type: 'change', target: height });
+    const product = saved.station_product;
+    chooseRadioView(editor, 'national');
+    assert.equal(saved.map_height, 550);
+    assert.equal(saved.center_latitude, -27.5);
+    assert.equal(saved.center_longitude, 153);
+    assert.equal(saved.radar_station, radar.radar_station);
+    assert.equal(Object.hasOwn(saved, 'station_product'), false);
+    editor._chooseRadarStation('71');
+    chooseRadioView(editor, 'station');
+    assert.equal(saved.map_height, 480);
+    assert.equal(saved.station_product, product);
+    assert.equal(Object.hasOwn(saved, 'radar_station'), false);
+    chooseRadioView(editor, 'national');
+    assert.equal(saved.radar_station, '71');
+  }
+});
+
+test('an implicit national height and home location survive a round trip without new config keys', () => {
+  const editor = new (createHarness().Editor)();
+  let config;
+  editor.addEventListener('config-changed', ({ detail }) => { config = detail.config; editor.setConfig(config); });
+  editor.setConfig({ type: 'custom:bom-radar-card', frame_count: 4 });
+  const controls = editor.shadowRoot.getElementById('show_playback');
+  controls.dispatchEvent({ type: 'change', target: controls });
+  const before = Object.keys(config).sort();
+  chooseRadioView(editor, 'station');
+  chooseRadioView(editor, 'national');
+  assert.deepEqual(Object.keys(config).sort(), before);
+  for (const key of ['map_height', 'station_product', 'radar_station', 'center_latitude', 'center_longitude']) {
+    assert.equal(Object.hasOwn(config, key), false, key);
+  }
+});
+
+test('the panel height limit applies to automatic Classic height in a panel view', async () => {
+  for (const layout of ['panel', 'grid', undefined]) {
+    const harness = createHarness();
+    const card = new harness.Card();
+    card.setConfig(stationConfig({ map_height: 'auto' }));
+    card.hass = createStationApi().decorate(issueHass());
+    setConnected(card, true);
+    await flushLong(() => card._committedSource === 'station');
+    card.layout = layout;
+    assert.equal(card.dataset.layout, layout);
+    assert.equal(card.layout, layout);
+    setConnected(card, false);
+  }
+});
+
+test('automatic Classic height shrinks the picture to a saved dashboard slot and recovers', async () => {
+  const harness = createHarness();
+  const card = new harness.Card();
+  card.setConfig(stationConfig({ map_height: 'auto' }));
+  card.hass = createStationApi().decorate(issueHass());
+  setConnected(card, true);
+  await flushLong(() => card._committedSource === 'station');
+  card.layout = 'grid';
+  const content = card.shadowRoot.querySelector('.card-content');
+  const map = card.shadowRoot.getElementById('map');
+  let slotHeight = 504;
+  card._getLayoutSlot = () => ({ getBoundingClientRect: () => ({ height: slotHeight }) });
+  // A 505 px wide column: the square picture plus 47 px of bar and borders.
+  card.getBoundingClientRect = () => ({ width: 505, height: 552 });
+  map.getBoundingClientRect = () => ({ height: 505 });
+
+  card._syncSlotFit();
+  assert.equal(card.dataset.slotFit, '457px');
+  assert.equal(content.style['--bom-slot-size'], '457px');
+
+  // A slot with room to spare, or one sized to the card, leaves the picture at full width.
+  for (const height of [552, 700]) {
+    slotHeight = height;
+    card._syncSlotFit();
+    assert.equal(card.dataset.slotFit, undefined, `slot ${height}`);
+    assert.equal(content.style['--bom-slot-size'], undefined);
+  }
+
+  // A slot too small for a readable picture is left alone, and a panel view uses its own rule.
+  slotHeight = 150;
+  card._syncSlotFit();
+  assert.equal(card.dataset.slotFit, undefined);
+  slotHeight = 504;
+  card.layout = 'panel';
+  assert.equal(card.dataset.slotFit, undefined);
+
+  // A fixed height never shrinks to the slot.
+  card.layout = 'grid';
+  card._syncSlotFit();
+  assert.equal(card.dataset.slotFit, '457px');
+  card.setConfig(stationConfig({ map_height: 420 }));
+  card._syncSlotFit();
+  assert.equal(card.dataset.slotFit, undefined);
+  setConnected(card, false);
+});
+
+test('the timeline has no drag handle by default: a tap picks a frame and the keyboard steps through', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  const card = await initializeStationCard(harness, api, stationConfig());
+  const slider = timeline(card);
+  assert.equal(card.shadowRoot.querySelector('.card-content').classList.contains('has-scrubber'), false);
+
+  scrubToFrame(card, 2);
+  assert.equal(card._currentFrame, 2);
+  assert.equal(card._playing, false);
+  assert.equal(slider.hasPointerCapture(1), false, 'a swipe is left to scroll the page');
+  assert.equal(card._scrubFraction, null);
+  slider.dispatchEvent({ type: 'pointermove', isPrimary: true, pointerId: 1, clientX: slider.clientWidth + 30 });
+  assert.equal(card._currentFrame, 2, 'moving the pointer does not drag without the handle');
+
+  // Up and Down step like Right and Left, as assistive technology expects of a slider.
+  pressSliderKey(card, 'ArrowUp');
+  assert.equal(card._currentFrame, 3);
+  pressSliderKey(card, 'ArrowDown');
+  pressSliderKey(card, 'ArrowDown');
+  assert.equal(card._currentFrame, 1);
+  setConnected(card, false);
+});
+
+test('editor saves the timeline handle only while it is on and restores a saved layout height per view', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  let saved;
+  editor.addEventListener('config-changed', ({ detail }) => { saved = detail.config; editor.setConfig(saved); });
+  editor.setConfig(issueConfig({ grid_options: { columns: 12, rows: 7 } }));
+  const handle = () => editor.shadowRoot.getElementById('show_scrubber');
+  assert.equal(handle().checked, false);
+  handle().checked = true;
+  handle().dispatchEvent({ type: 'change', target: handle() });
+  assert.equal(saved.show_scrubber, true);
+  handle().checked = false;
+  handle().dispatchEvent({ type: 'change', target: handle() });
+  assert.equal(Object.hasOwn(saved, 'show_scrubber'), false);
+
+  // The national map's saved height comes back after a look at Classic radar.
+  chooseRadioView(editor, 'station');
+  assert.deepEqual({ ...saved.grid_options }, { columns: 12 });
+  chooseRadioView(editor, 'national');
+  assert.deepEqual({ ...saved.grid_options }, { columns: 12, rows: 7 });
+  chooseRadioView(editor, 'station');
+  assert.deepEqual({ ...saved.grid_options }, { columns: 12 });
+});
+
+test('editor clears a saved dashboard height when first switching to Classic radar and explains one that remains', () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  let saved;
+  editor.addEventListener('config-changed', ({ detail }) => { saved = detail.config; editor.setConfig(saved); });
+  editor.setConfig(issueConfig({ grid_options: { columns: 12, rows: 5 } }));
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /saved-size-help/);
+  chooseRadioView(editor, 'station');
+  assert.deepEqual({ ...saved.grid_options }, { columns: 12 });
+  assert.doesNotMatch(editor.shadowRoot.innerHTML, /saved-size-help/);
+
+  // A height saved on a Classic card is the owner's to change; the editor says how.
+  const classic = new harness.Editor();
+  classic.setConfig(stationConfig({ map_height: 'auto', grid_options: { rows: 8 } }));
+  assert.match(classic.shadowRoot.innerHTML, /id="saved-size-help">This card has a height saved under <strong>Layout<\/strong>/);
+  classic.setConfig(stationConfig({ map_height: 420, grid_options: { rows: 8 } }));
+  assert.doesNotMatch(classic.shadowRoot.innerHTML, /saved-size-help/);
+
+  // Only the saved rows go: a grid_options with nothing else is removed.
+  const rowsOnly = new harness.Editor();
+  let rowsConfig;
+  rowsOnly.addEventListener('config-changed', ({ detail }) => { rowsConfig = detail.config; });
+  rowsOnly.setConfig(issueConfig({ grid_options: { rows: 5 } }));
+  chooseRadioView(rowsOnly, 'station');
+  assert.equal(Object.hasOwn(rowsConfig, 'grid_options'), false);
+});
+
+test('reduced motion starts paused by default and honours manual Play and explicit playback choices', async () => {
+  for (const mode of [undefined, 'paused', 'loop', 'once']) {
+    const harness = createHarness();
+    harness.window.matchMedia = query => ({ matches: query === '(prefers-reduced-motion: reduce)' });
+    const card = await initializeCard(harness, issueConfig({ startup_playback: mode }));
+    assert.equal(card._playing, mode === 'loop' || mode === 'once');
+    assert.equal(card._currentFrame, mode === 'once' ? 0 : card._timestamps.length - 1);
+    if (!card._playing) {
+      card.shadowRoot.getElementById('play-btn').click();
+      assert.equal(card._playing, true);
+      runAnimationStep(harness);
+      assert.equal(card._currentFrame, 0);
+    }
+    setConnected(card, false);
+  }
+});
+
+test('overzoom preserves a failed refresh and its commit time until a successful refresh', async () => {
+  let online = true;
+  const harness = createHarness({ tileResponder: () => online });
+  const card = await initializeCard(harness, issueConfig({ allow_overzoom: true }));
+  const lastSuccess = card._radarCommittedAt;
+  setClockOffset(harness, 20 * 60_000);
+  online = false;
+  const refresh = card._refreshData();
+  await failTilesThroughRetry(harness, 18);
+  await refresh;
+  online = true;
+  const oldLayers = card._radarLayers;
+  card._map.fire('zoomstart');
+  card._map.options.zoom = 9;
+  await Promise.all(card._map.events.zoomend.map(listener => listener()));
+  assert.notEqual(card._radarLayers, oldLayers);
+  assert.equal(card._getRadarStatus(), 'stale');
+  assert.equal(card._radarCommittedAt, lastSuccess);
+  await card._refreshData();
+  assert.equal(card._getRadarStatus(), 'ready');
+  assert.ok(card._radarCommittedAt > lastSuccess);
+  setConnected(card, false);
+});
+
+test('a single observation uses the previous published slot and labels its actual time', async () => {
+  const probes = [];
+  const harness = createHarness({ imageResponder: url => {
+    probes.push(new URL(url).searchParams.get('time'));
+    return probes.length > 1;
+  } });
+  const card = await initializeCard(harness, issueConfig({ frame_count: 1 }));
+  assert.equal(probes.length, 2);
+  assert.equal(Date.parse(probes[0]) - Date.parse(probes[1]), 5 * 60_000);
+  assert.deepEqual([...card._timestamps], [probes[1]]);
+  assert.equal(timeLabel(card), localTime(probes[1]));
+  setConnected(card, false);
+
+  const forecast = createHarness();
+  const forecastCard = await initializeCard(forecast, issueConfig({ frame_count: 1, layer: 'forecast_rain_chance_daily' }));
+  assert.equal(forecast.imageProbeState.requests.length, 0);
+  setConnected(forecastCard, false);
+});
+
+test('lightning follows integration changes and releases its timer, layers and attribution', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({ show_lightning: true, show_attribution: true, show_marker: true }));
+  assert.equal(harness.leafletState.markers[0].options.keyboard, false);
+  const map = card._map;
+  const hass = issueHass();
+  hass.config.components = ['blitzortung'];
+  card.hass = hass;
+  const overlay = card._lightning;
+  const timer = overlay._ageTimer;
+  const layer = overlay._layer;
+  assert.ok(map.hasLayer(layer));
+  assert.ok(harness.scheduler.intervals.has(timer));
+  card.hass = hass;
+  assert.equal(card._lightning, overlay);
+  assert.equal(map.attributionControl.attributions.filter(text => text.includes('Blitzortung')).length, 1);
+  hass.config.components = [];
+  card.hass = hass;
+  assert.equal(card._lightning, null);
+  assert.ok(!map.hasLayer(layer));
+  assert.ok(!harness.scheduler.intervals.has(timer));
+  assert.equal(map.attributionControl.attributions.length, 0);
+  hass.config.components = ['blitzortung'];
+  card.hass = hass;
+  assert.ok(card._lightning);
+  assert.notEqual(card._lightning, overlay);
+  setConnected(card, false);
+});
+
+test('the scrubber snaps pointer drags to frames and supports navigation across a 24-frame loop', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  api.frames = stationFrames(24);
+  const card = await initializeStationCard(harness, api, stationConfig({ frame_count: 24, show_scrubber: true }));
+  const slider = timeline(card);
+  assert.ok(card.shadowRoot.querySelector('.card-content').classList.contains('has-scrubber'));
+  scrubToFrame(card, 0);
+  assert.equal(card._playing, false);
+  slider.dispatchEvent({ type: 'pointermove', isPrimary: true, pointerId: 1, clientX: slider.clientWidth + 30 });
+  assert.equal(card._currentFrame, 23);
+  for (const [key, index] of [['Home', 0], ['ArrowRight', 1], ['PageUp', 6], ['PageDown', 1], ['End', 23], ['ArrowLeft', 22]]) {
+    pressSliderKey(card, key);
+    assert.equal(card._currentFrame, index, key);
+    assert.equal(slider.getAttribute('aria-valuenow'), String(index + 1));
+  }
+  assert.equal(slider.getAttribute('aria-valuetext'), `${timeLabel(card)} · 5 minutes before latest`);
+  setConnected(card, false);
+});
+
+for (const timedOut of [false, true]) {
+  test(`one-shot national startup waits for a late middle frame ${timedOut ? 'until the deadline' : 'and plays it'}`, async () => {
+    const held = [];
+    const harness = createHarness({
+      tileResponder: (_url, { index }) => index === 2 || index === 3 ? new Promise(resolve => held.push(resolve)) : true,
+    });
+    const card = new harness.Card();
+    card.setConfig(issueConfig({ frame_count: 3, startup_playback: 'once' }));
+    card.hass = issueHass();
+    setConnected(card, true);
+    await flushUntil(() => held.length === 2);
+    await drainMicrotasks();
+    assert.equal(card._animationTimer, null);
+    assert.equal(card._committedSource, null, 'the oldest and newest frames alone cannot start the sequence');
+    if (timedOut) harness.scheduler.runNextTimeout(20_000);
+    else held.forEach(resolve => resolve(true));
+    await flushUntil(() => card._animationTimer !== null);
+    const played = [card._currentFrame];
+    while (played.length < 4 && card._animationTimer) {
+      runAnimationStep(harness);
+      played.push(card._currentFrame);
+    }
+    assert.deepEqual(played, timedOut ? [0, 2] : [0, 1, 2]);
+    assert.equal(card._playing, false);
+    setConnected(card, false);
+  });
+}
+
+test('offscreen cards suspend playback across refresh and page visibility changes', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig());
+  const visibility = visible => harness.observerState.intersection[0].callback([{ isIntersecting: visible }]);
+  visibility(false);
+  await card._refreshData();
+  setPageVisibility(harness, 'hidden');
+  setPageVisibility(harness, 'visible');
+  assert.equal(card._animationTimer, null);
+  visibility(true);
+  assert.ok(card._animationTimer);
+  card.shadowRoot.getElementById('play-btn').click();
+  visibility(false);
+  visibility(true);
+  assert.equal(card._animationTimer, null);
+  setConnected(card, false);
+});
+
+test('a hidden page cancels the companion loading retry and checks again on return', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  api.status = 'loading';
+  api.frames = [];
+  const card = await initializeStationCard(harness, api, stationConfig());
+  assert.ok(card._stationRetryTimer);
+  const requests = api.manifestRequests;
+  setPageVisibility(harness, 'hidden');
+  card._scheduleStationRetry(10_000);
+  assert.equal(card._stationRetryTimer, null);
+  assert.equal(api.manifestRequests, requests);
+  setPageVisibility(harness, 'visible');
+  await flushUntil(() => api.manifestRequests > requests && card._stationRetryTimer !== null);
+  setConnected(card, false);
+});
+
+test('only visible basemap tile errors contribute to the warning, with recovery on load and pan', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig());
+  const base = card._map.layers[0];
+  const error = harness.document.createElement('img');
+  const loaded = harness.document.createElement('img');
+  const view = x => {
+    base._tileZoom = 7;
+    base._fakeRange = { min: { x, y: 76 }, max: { x, y: 76 } };
+    card._map.fire('moveend');
+  };
+  base._tiles = { '117:76:7': { current: true, el: error }, '118:76:7': { current: true, el: loaded } };
+  view(117);
+  base.fire('tileerror', { tile: error });
+  base.fire('tileload', { tile: loaded });
+  await drainMicrotasks();
+  assert.equal(radarStatus(card).textContent, 'Background map unavailable');
+  assert.equal(radarStatus(card).parentNode.getAttribute('role'), 'status');
+  assert.ok(card._animationTimer);
+  const badge = radarStatus(card);
+  let writes = 0;
+  const message = badge.textContent;
+  Object.defineProperty(badge, 'textContent', { get: () => message, set: () => writes++ });
+  runAnimationStep(harness);
+  assert.equal(writes, 0, 'identical live status is not announced again');
+  view(118);
+  await drainMicrotasks();
+  assert.equal(radarStatus(card), null);
+  view(117);
+  await drainMicrotasks();
+  assert.equal(radarStatus(card).textContent, message);
+  base.fire('tileload', { tile: error });
+  await drainMicrotasks();
+  assert.equal(radarStatus(card), null);
+  setConnected(card, false);
+});
+
+function choosePlaybackRange(card, range) {
+  const select = card.shadowRoot.querySelector('.station-range-switch');
+  select.value = String(range);
+  select.dispatchEvent({ type: 'change' });
+  return card._stationRefreshInFlight;
+}
+
+test('the Classic playback range switch offers only this radar’s products and keeps the saved default', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  const config = stationConfig({ station_product: 'IDR073', startup_playback: 'paused' });
+  const card = await initializeStationCard(harness, api, config);
+  const select = card.shadowRoot.querySelector('.station-range-switch');
+  assert.deepEqual(select.children.map(o => o.textContent), ['128 km', '256 km', '512 km']);
+  assert.equal(select.value, '128');
+  assert.deepEqual(api.manifestPaths, ['bom_radar_station/IDR073/manifest']);
+  card._showFrame(2);
+  await choosePlaybackRange(card, 256);
+  assert.equal(card._stationScene.productId, 'IDR072');
+  assert.equal(card._playing, false);
+  assert.equal(card._currentFrame, api.frames.length - 1);
+  assert.equal(card._config.station_product, 'IDR073');
+  card.setConfig({ ...config });
+  assert.equal(card._getStationProduct().id, 'IDR072', 'ordinary dashboard updates preserve the choice');
+  setConnected(card, false);
+  const reopened = await initializeStationCard(harness, api, config);
+  assert.equal(reopened._stationScene.productId, 'IDR073');
+  setConnected(reopened, false);
+});
+
+for (const stage of ['manifest', 'layers', 'frames']) {
+  test(`a superseded range cancels its ${stage} and never changes the visible product`, async () => {
+    const harness = createHarness();
+    const api = createStationApi();
+    const card = await initializeStationCard(harness, api, stationConfig());
+    const select = card.shadowRoot.querySelector('.station-range-switch');
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    api.manifestGate = id => id === 'IDR042' && stage === 'manifest' ? gate : null;
+    api.imageGate = path => path.includes(`IDR042/${stage}/`) ? gate : null;
+    const pending = choosePlaybackRange(card, 256);
+    const signals = () => [...api.signals].filter(([path]) => path.includes(`IDR042/${stage}`)).map(([,s]) => s);
+    await flushLong(() => signals().length > 0);
+    assert.match(select.getAttribute('aria-label'), /Classic radar range · Newcastle · 128 km/);
+    assert.match(card._stationScene.root.getAttribute('aria-label'), /128 km/);
+    assert.match(card.shadowRoot.querySelector('.layer-badge').innerHTML, /128 km/);
+    runAnimationStep(harness);
+    const frame = card._currentFrame;
+    await choosePlaybackRange(card, 64);
+    assert.ok(signals().every(s => s.aborted), 'abandoned requests were aborted');
+    release();
+    await pending;
+    assert.equal(card._stationScene.productId, 'IDR044');
+    assert.equal(card.shadowRoot.querySelectorAll('.station-scene').length, 1);
+    assert.match(select.getAttribute('aria-label'), /Classic radar range · Newcastle · 64 km/);
+    assert.equal(card._playing, true);
+    assert.equal(card._currentFrame, frame);
+    assert.equal(card._config.station_product, 'IDR043');
+    setConnected(card, false);
+  });
+}
+
+test('a new range keeps the old picture while loading, labels its fallback and switches back', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  const card = await initializeStationCard(harness, api, stationConfig());
+  const select = card.shadowRoot.querySelector('.station-range-switch');
+  api.manifestOverrides.IDR042 = {status: 'loading'};
+  await choosePlaybackRange(card, 256);
+  assert.equal(card._committedSource, 'station');
+  assert.equal(card._stationScene.productId, 'IDR043');
+  api.manifestOverrides.IDR042.status = 'unavailable';
+  await card._refreshStation();
+  assert.equal(card._committedSource, 'mosaic');
+  assert.match(radarStatus(card).textContent, /Newcastle · 256 km/);
+  assert.match(select.getAttribute('aria-label'), /National map/);
+  await choosePlaybackRange(card, 128);
+  assert.equal(card._committedSource, 'station');
+  assert.match(select.getAttribute('aria-label'), /Classic radar range · Newcastle · 128 km/);
+  setConnected(card, false);
+});
+
+test('the Classic editor can hide the playback range switch without changing the saved product', async () => {
+  const harness = createHarness();
+  const editor = new harness.Editor();
+  let saved;
+  editor.addEventListener('config-changed', ({ detail }) => { saved = detail.config; });
+  editor.setConfig(stationConfig());
+  const toggle = editor.shadowRoot.getElementById('show_range_switch');
+  assert.equal(toggle.checked, true);
+  toggle.checked = false;
+  toggle.dispatchEvent({type:'change'});
+  assert.equal(saved.show_range_switch, false);
+  assert.equal(saved.station_product, 'IDR043');
+  const card = await initializeStationCard(harness, createStationApi(), saved);
+  assert.equal(card.shadowRoot.querySelector('.station-range-switch'), null);
+  assert.equal(card._committedSource, 'station');
+  editor.setConfig(issueConfig());
+  assert.equal(editor.shadowRoot.getElementById('show_range_switch'), null);
+  setConnected(card, false);
+});
+
+test('returning to the displayed range supersedes a fallback mosaic still loading', async () => {
+  const tiles = [];
+  const harness = createHarness({ tileResponder: () => new Promise(resolve => tiles.push(resolve)) });
+  const api = createStationApi();
+  const card = await initializeStationCard(harness, api, stationConfig());
+  api.manifestOverrides.IDR042 = { status: 'unavailable' };
+  const fallback = choosePlaybackRange(card, 256);
+  await flushLong(() => tiles.length > 0);
+  await choosePlaybackRange(card, 128);
+  tiles.forEach(resolve => resolve(true));
+  await fallback;
+  assert.equal(card._committedSource, 'station');
+  assert.equal(card._stationScene.productId, 'IDR043');
+  assert.equal(card._getRadarStatus(), 'ready');
+  assert.equal(card._pendingRadarBatches.size, 0);
+  setConnected(card, false);
+});
+
+test('national markers follow changed hass states in place and activate more-info without moving the map', async () => {
+  const harness = createHarness();
+  const card = new harness.Card();
+  const person = {
+    state: 'home', attributes: { latitude: -33, longitude: 151, friendly_name: 'Alex Taylor' },
+    last_updated: new Date(Date.now() - 305000).toISOString(),
+  };
+  const id = 'person.alex';
+  const device = 'device_tracker.car';
+  card.setConfig(issueConfig({ entities: [id, device], show_marker: true }));
+  card.hass = issueHass({ [id]: person });
+  setConnected(card, true);
+  await flushUntil(() => card._controlsReady);
+  const layer = card._entityMarkers.group;
+  const marker = layer.layers[0];
+  const button = marker.options.icon.html;
+  assert.equal(button.localName, 'button');
+  assert.equal(button.getAttribute('aria-label'), 'Alex Taylor · Updated 5 min ago');
+  assert.equal(button.firstChild.textContent, 'AT');
+  let tapped;
+  card.addEventListener('hass-more-info', e => { tapped = e; });
+  button.click();
+  assert.equal(tapped.detail.entityId, id);
+  assert.equal(tapped.composed && tapped.bubbles, true);
+  const map = card._map;
+  for (const method of ['panTo', 'fitBounds', 'setView']) map[method] = () => assert.fail(method);
+  const car = { state: 'away', attributes: { latitude: 0, longitude: 0 } };
+  card.hass = issueHass({ [id]: person, [device]: car });
+  assert.equal(layer.layers.length, 2);
+  const unchangedCar = layer.layers[1];
+  unchangedCar.setLatLng = () => assert.fail('repositioned unrelated tracker');
+  const moved = { ...person, attributes: { ...person.attributes, latitude: -34 } };
+  card.hass = issueHass({ [id]: moved, [device]: car });
+  assert.equal(layer.layers[0], marker);
+  assert.deepEqual(Array.from(marker.latlng), [-34, 151]);
+  assert.equal(card._map, map);
+  for (const hidden of [{ ...person, state: 'unavailable' }, { ...person, attributes: {} },
+    { ...person, attributes: { latitude: '', longitude: 151 } },
+    { ...person, attributes: { latitude: 97, longitude: 151 } }, undefined]) {
+    card.hass = issueHass({ [id]: hidden, [device]: car });
+    assert.deepEqual(layer.layers, [unchangedCar]);
+    card.hass = issueHass({ [id]: moved, [device]: car });
+    assert.equal(layer.layers.length, 2);
+  }
+  assert.equal(harness.consoleMessages.warn.filter(args => args[0].includes('entries in entities')).length, 1);
+  setConnected(card, false);
+  assert.equal(card._entityMarkers, null);
+});
+
+test('map entities editor round-trips overrides and removes an empty list', () => {
+  const editor = new (createHarness().Editor)();
+  const override = { entity: 'person.alex', name: 'Al', color: '#136' };
+  editor.setConfig(issueConfig({ entities: [override, 'person.kim'] }));
+  let saved;
+  editor.addEventListener('config-changed', event => { saved = event.detail.config; });
+  const edit = value => {
+    const input = editor.shadowRoot.getElementById('marker-entities');
+    input.value = value;
+    input.dispatchEvent({ type: 'change', target: input });
+  };
+  edit('device_tracker.car, person.alex');
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.entities)), ['device_tracker.car', override]);
+  assert.equal(editor.shadowRoot.getElementById('marker-entities').value, 'device_tracker.car, person.alex');
+  edit('');
+  assert.ok(!('entities' in saved));
+});
+
+test('entity markers leave the national fallback when classic imagery returns', async () => {
+  const site = createClassicSite({ reachable: false });
+  const api = withoutIntegration();
+  const id = 'zone.work';
+  const card = new site.harness.Card();
+  card.setConfig(stationConfig({ entities: [id] }));
+  card.hass = api.decorate(issueHass({ [id]: { state: '0', attributes: { latitude: -33, longitude: 151 } } }));
+  setConnected(card, true);
+  await flushLong(() => card._committedSource === 'mosaic' && isStarted(card));
+  const group = card._entityMarkers.group;
+  assert.equal(group.layers.length, 1);
+  site.reachable = true;
+  setClockOffset(site.harness, 2 * 60_000);
+  await runStationPoll(site.harness);
+  await flushLong(() => card._committedSource === 'station');
+  assert.equal(card._entityMarkers, null);
+  assert.ok(!card._map.hasLayer(group));
+  setConnected(card, false);
+});
+
+for (const tag of ['ha-entities-picker', 'ha-entity-picker']) {
+  test(`editor uses ${tag} when registered and retains names and colours on save`, () => {
+    const h = createHarness();
+    h.customElements.define(tag, class {});
+    const editor = new h.Editor();
+    const hass = issueHass();
+    editor.hass = hass;
+    const device = { entity: 'device_tracker.car', name: 'Car', color: '#bac' };
+    editor.setConfig(issueConfig({ entities: [device] }));
+    const multi = tag === 'ha-entities-picker';
+    const picker = editor.shadowRoot.getElementById(multi ? 'marker-entities' : 'marker-entity-1');
+    assert.equal(picker.hass, hass);
+    for (const [entity_id, attributes, expected] of [
+      ['person.a', {}, true], ['sensor.gps', { latitude: 0, longitude: 0 }, true], ['sensor.no_location', {}, false],
+    ]) assert.equal(picker.entityFilter({ entity_id, attributes }), expected);
+    let config;
+    editor.addEventListener('config-changed', e => { config = e.detail.config; });
+    picker.dispatchEvent({ type: 'value-changed', stopPropagation() {}, detail: { value: multi ? [device.entity, 'person.a'] : 'person.a' } });
+    assert.deepEqual(JSON.parse(JSON.stringify(config.entities)), [device, 'person.a']);
+  });
+}
+
+test('entity pictures stay on the HA origin and a failed or obsolete picture falls back to initials', async () => {
+  const h = createHarness();
+  h.window.location = new URL('https://ha.example/dashboard/radar');
+  const calls = [];
+  h.sandbox.AbortController = AbortController;
+  h.sandbox.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return { ok: true, blob: async () => new Blob(['avatar']) };
+  };
+  const card = new h.Card();
+  const update = entity_picture => { card.hass = issueHass({ 'person.a': { state: 'home',
+    attributes: { latitude: 1, longitude: 1, friendly_name: 'A Lee', entity_picture },
+  } }); };
+  card.setConfig(issueConfig({ entities: ['person.a'] }));
+  update('//outside.example/picture.jpg');
+  setConnected(card, true);
+  await flushUntil(() => card._controlsReady);
+  assert.equal(calls.length, 0);
+  const button = card._entityMarkers.group.layers[0].options.icon.html;
+  update('/api/image/a');
+  await flushUntil(() => button.children.length === 2);
+  assert.equal(calls[0].url, 'https://ha.example/api/image/a');
+  assert.equal(calls[0].options.referrerPolicy, 'no-referrer');
+  assert.equal(calls[0].options.mode, 'same-origin');
+  assert.equal(button.children[1].referrerPolicy, 'no-referrer');
+  button.children[1].onerror();
+  assert.equal(button.children.length, 1);
+  assert.equal(button.firstChild.textContent, 'AL');
+  assert.equal(h.document.objectUrls.size, 0);
+  update('/api/image/new');
+  update('https://outside.example/image');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(button.children.length, 1);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].options.signal.aborted);
+  setConnected(card, false);
+});
+
+test('a new range keeps the scrubber under a held pointer until the drag ends', async () => {
+  const harness = createHarness();
+  const api = createStationApi();
+  const card = await initializeStationCard(harness, api, stationConfig({ show_scrubber: true }));
+  const slider = timeline(card);
+  scrubToFrame(card, 2);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  api.imageGate = path => path.includes('IDR042/frames/') && !path.includes(api.frames.at(-1).id) ? gate : null;
+  await choosePlaybackRange(card, 256);
+  assert.equal(card._currentFrame, 8, 'only the newest replacement has decoded');
+  release();
+  await flushLong(() => card._getFrameStates().every(state => state === 'ready'));
+  await drainMicrotasks();
+  assert.equal(card._currentFrame, 2);
+  assert.equal(card._playing, false);
+  slider.dispatchEvent({ type: 'lostpointercapture', pointerId: 1 });
+  await choosePlaybackRange(card, 128);
+  assert.equal(card._currentFrame, 8, 'a normal paused range change opens at the latest frame');
+  setConnected(card, false);
+});
+
+test('startup failure retries wait while the page is hidden and recover when shown', async () => {
+  const harness = createHarness({ tileLayerThrows: true });
+  const card = new harness.Card();
+  card.setConfig(issueConfig());
+  setConnected(card, true);
+  card.hass = issueHass();
+  await flushUntil(() => harness.consoleMessages.error.length === 1);
+  card.hass = issueHass();
+  await flushUntil(() => harness.consoleMessages.error.length === 2);
+  setPageVisibility(harness, 'hidden');
+  assert.equal(card._initRetryTimer, null);
+  card.hass = issueHass();
+  await drainMicrotasks();
+  assert.equal(harness.leafletState.maps.length, 2);
+  harness.leafletState.tileLayerThrows = false;
+  setPageVisibility(harness, 'visible');
+  await flushUntil(() => card._controlsReady);
+  assert.equal(harness.leafletState.maps.length, 3);
+  setConnected(card, false);
 });

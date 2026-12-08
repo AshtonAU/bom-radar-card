@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .ftp_session import ConnectionDeferred, async_run_ftp
 from .station import (
     PRODUCT_ERRORS,
     SESSION_ERRORS,
@@ -60,6 +61,10 @@ class UnknownProduct(Exception):
 
 class HubBusy(Exception):
     """Too many products are in use to start another one."""
+
+
+def _error_summary(err: Exception) -> str:
+    return f"{type(err).__name__}: {err}"[:256]
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -120,7 +125,8 @@ class StationHub:
         # After a failed FTP session no new session starts before this time.
         self._connect_after: datetime | None = None
         self._connect_backoff: timedelta | None = None
-        self._connect_failure: Exception | None = None
+        self._connect_failure: str | None = None
+        self._failure_generation = 0
         self._create_task: Callable[[Coroutine], asyncio.Task] = asyncio.create_task
         self._stopped = False
 
@@ -152,6 +158,13 @@ class StationHub:
         self._scheduler = None
         self._active.clear()
         self._tasks.clear()
+        self._catalogue_task = None
+        self._publishing.clear()
+        self._publishing_checked = None
+        self._publishing_error = None
+        self._connect_failure = None
+        self._connect_after = None
+        self._connect_backoff = None
 
     # Card-facing API -------------------------------------------------------
 
@@ -182,7 +195,7 @@ class StationHub:
         checked = self._publishing_checked
         fresh_for = CATALOGUE_RETRY if self._publishing_error else CATALOGUE_TTL
         if checked is None or now - checked >= fresh_for:
-            if self._catalogue_task is None and not self._may_connect(now):
+            if self._catalogue_task is None and not self._may_connect():
                 # Availability is unknown until BOM accepts connections again.
                 self._publishing_error = self._connect_error()
             else:
@@ -245,7 +258,7 @@ class StationHub:
             "connection": {
                 "waiting_seconds": seconds_until(self._connect_after),
                 "backoff_seconds": round(self._connect_backoff.total_seconds()) if self._connect_backoff else None,
-                "last_failure": self._connect_error() if self._connect_failure else None,
+                "last_failure": self._connect_failure,
             },
             "availability": {
                 "checked": _iso(self._publishing_checked),
@@ -299,19 +312,23 @@ class StationHub:
         if state:
             self._logger.debug("Stopped fetching %s: no card has shown it recently", product_id)
 
-    def _may_connect(self, now: datetime) -> bool:
-        return self._connect_after is None or self._connect_after - now <= GROUP_WINDOW
+    def _may_connect(self) -> bool:
+        # The executor also checks this immutable deadline just before connecting.
+        deadline = self._connect_after
+        return deadline is None or self._now() >= deadline
 
     def _connect_error(self) -> str:
-        err = self._connect_failure
-        return f"{type(err).__name__}: {err}" if err else "waiting to reconnect to BOM"
+        return self._connect_failure or "waiting to reconnect to BOM"
 
     def _session_failed(self, err: Exception, now: datetime) -> None:
         self._connect_backoff = retry_interval(self._connect_backoff)
         self._connect_after = now + self._connect_backoff
-        self._connect_failure = err
+        self._failure_generation += 1
+        self._connect_failure = _error_summary(err)
 
-    def _session_succeeded(self) -> None:
+    def _session_succeeded(self, generation: int) -> None:
+        if generation != self._failure_generation:
+            return
         self._connect_after = None
         self._connect_backoff = None
         self._connect_failure = None
@@ -324,7 +341,8 @@ class StationHub:
         reports why instead of waiting.
         """
         pending = [state for state in states if state.refresh is None]
-        if pending and not self._may_connect(self._now()):
+        if pending and not self._may_connect():
+            assert self._connect_after is not None
             for state in pending:
                 state.next_poll = max(state.next_poll, self._connect_after)
                 if state.cache.checked_at is None:
@@ -344,7 +362,7 @@ class StationHub:
         product_id = state.product.product_id
         if isinstance(result, Exception):
             state.backoff = retry_interval(state.backoff)
-            state.cache.record_failure(f"{type(result).__name__}: {result}")
+            state.cache.record_failure(_error_summary(result))
             state.next_poll = done + state.backoff
             if not state.failing:
                 self._logger.warning("BOM FTP update for %s failed: %s", product_id, result)
@@ -385,28 +403,33 @@ class StationHub:
                 for state in states
             ]
             async with self._sessions:
-                if not self._may_connect(self._now()):
-                    # Another session failed while this one was queued: share
-                    # its outcome rather than connecting again straight away.
-                    results = {state.product.product_id: self._connect_failure for state in states}
+                try:
+                    if not self._may_connect():
+                        raise ConnectionDeferred
+                    generation = self._failure_generation
+                    results = await async_run_ftp(
+                        self._run_blocking, self._fetch, requests, may_connect=self._may_connect,
+                    )
+                except ConnectionDeferred:
+                    for state in states:
+                        state.cache.record_failure(self._connect_error())
+                        state.next_poll = max(state.next_poll, self._connect_after or self._now())
+                    return
+                except Exception as err:  # noqa: BLE001 - every session failure is recorded and retried
+                    # Includes a refused login (530), which ftplib raises as error_perm.
+                    if not isinstance(err, SESSION_ERRORS + PRODUCT_ERRORS):
+                        self._logger.exception("Unexpected error updating BOM station products")
+                    self._session_failed(err, self._now())
+                    results = {state.product.product_id: err for state in states}
                 else:
-                    try:
-                        results = await self._run_blocking(self._fetch, requests)
-                    except Exception as err:  # noqa: BLE001 - every session failure is recorded and retried
-                        # Includes a refused login (530), which ftplib raises as error_perm.
-                        if not isinstance(err, SESSION_ERRORS + PRODUCT_ERRORS):
-                            self._logger.exception("Unexpected error updating BOM station products")
-                        self._session_failed(err, self._now())
-                        results = {state.product.product_id: err for state in states}
+                    # A session that failed part-way returns what it had
+                    # fetched, with the failure for the remaining products.
+                    failure = next(
+                        (result for result in results.values() if isinstance(result, SESSION_ERRORS)), None)
+                    if failure is None:
+                        self._session_succeeded(generation)
                     else:
-                        # A session that failed part-way returns what it had
-                        # fetched, with the failure for the remaining products.
-                        failure = next(
-                            (result for result in results.values() if isinstance(result, SESSION_ERRORS)), None)
-                        if failure is None:
-                            self._session_succeeded()
-                        else:
-                            self._session_failed(failure, self._now())
+                        self._session_failed(failure, self._now())
             done = self._now()
             for state in states:
                 self._record(state, results.get(state.product.product_id) or ValueError("no result returned"), done)
@@ -419,19 +442,22 @@ class StationHub:
     async def _refresh_publishing(self) -> None:
         try:
             async with self._sessions:
-                if not self._may_connect(self._now()):
-                    # A session failed while this check was queued.
-                    self._publishing_error = self._connect_error()
-                    return
-                self._publishing = await self._run_blocking(self._check_publishing, self._now())
+                if not self._may_connect():
+                    raise ConnectionDeferred
+                generation = self._failure_generation
+                self._publishing = await async_run_ftp(
+                    self._run_blocking, self._check_publishing, self._now(), may_connect=self._may_connect,
+                )
             self._publishing_error = None
-            self._session_succeeded()
+            self._session_succeeded(generation)
+        except ConnectionDeferred:
+            self._publishing_error = self._connect_error()
         except Exception as err:  # noqa: BLE001 - reported to the editor and retried
             if isinstance(err, SESSION_ERRORS + PRODUCT_ERRORS):
                 self._logger.warning("BOM FTP availability check failed: %s", err)
             else:
                 self._logger.exception("Unexpected error checking BOM station availability")
-            self._publishing_error = f"{type(err).__name__}: {err}"
+            self._publishing_error = _error_summary(err)
             self._session_failed(err, self._now())
         finally:
             self._publishing_checked = self._now()
@@ -447,7 +473,7 @@ class StationHub:
             state for state in self._active.values()
             if state.refresh is None and state.next_poll - now <= GROUP_WINDOW
         ]
-        if not due or not self._may_connect(now):
+        if not due or not self._may_connect():
             return None
         return self._ensure_refresh(due)
 
@@ -455,10 +481,11 @@ class StationHub:
         now = self._now()
         deadlines = []
         # A due product waits for a failed session's backoff instead of waking every second.
-        gate = self._connect_after - GROUP_WINDOW if self._connect_after else None
         for state in self._active.values():
             if state.refresh is None:
-                poll = state.next_poll if gate is None else max(state.next_poll, gate)
+                poll = state.next_poll
+                if self._connect_after is not None:
+                    poll = max(poll, self._connect_after)
                 deadlines.append(min(poll, state.last_used + self._idle_after))
         if not deadlines:
             return None

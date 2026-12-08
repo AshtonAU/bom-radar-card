@@ -6,6 +6,7 @@
  * License: MIT
  */
 
+import { anySignal, throwIfAborted } from './abort.js';
 import * as Leaflet from 'leaflet/dist/leaflet-src.esm.js';
 
 import { BOM_LAYER_GROUPS, BOM_LAYERS, BOM_TILE_MATRIX_SETS } from './bom-layers.js';
@@ -18,6 +19,7 @@ import {
   pulseScale,
   removeLightningLayers,
 } from './lightning.js';
+import { EntityMarkers, normalizeMarkerEntities } from './entity-markers.js';
 import { getAutoHeightGridOptions, getFixedHeightGridOptions } from './grid-options.js';
 import { TILE_FAILED, TILE_OUT_OF_BOUNDS, loadImageWithRetry } from './image-retry.js';
 import { createResizeGuardedMap, invalidateMapSizeIfVisible } from './map-resize.js';
@@ -92,7 +94,7 @@ import {
   createImageAvailabilityProbe,
   createTimestampAvailabilityResolver,
 } from './timestamp-availability.js';
-import { formatLayerTimestamp, getTimePreferences } from './time-format.js';
+import { formatLabelNumbers, formatLayerTimestamp, formatNumber, getTimePreferences } from './time-format.js';
 import {
   DEFAULT_FORECAST_STEP_HOURS,
   generateFallbackTimestamps,
@@ -106,7 +108,7 @@ import { getLayerPickerBounds } from './layer-picker-layout.js';
 import { UI_THEME_CSS, getUiTheme, normalizeUiTheme, syncUiTheme, observeUiTheme } from './ui-theme.js';
 import { createAutoHideControls } from './auto-hide-controls.js';
 
-const CARD_VERSION = '1.17.1';
+const CARD_VERSION = '1.18.0';
 const DEFAULT_ACCENT_COLOR = '#00BCD4';
 const DEFAULT_UI_ACCENT_COLOR = '#F8FAFC';
 
@@ -135,6 +137,8 @@ const AUTO_HEIGHT_ESTIMATE = 460;
 const MAX_MOSAIC_FRAMES = 9;
 const DEFAULT_STATION_FRAMES = 18;
 const MAX_STATION_FRAMES = 24;
+// Below this the picture is too small to read, so a tiny saved slot is left alone.
+const MIN_SLOT_PICTURE_SIZE = 120;
 // A card that keeps failing to initialise retries on this schedule instead of
 // on every Home Assistant state update.
 const INIT_RETRY_BASE_MS = 5000;
@@ -153,7 +157,7 @@ const FORECAST_STEP_OPTIONS = [
 ];
 
 // What the chosen spacing plays for a layer, for the editor's help text.
-function describeForecastSpan(layerConfig, frameCount, forecastStepHours) {
+function describeForecastSpan(layerConfig, frameCount, forecastStepHours, locale) {
   if (!supportsForecastStep(layerConfig)) {
     return 'Applies to 3-hourly forecast layers, such as rain chance, wind and temperature.';
   }
@@ -161,9 +165,9 @@ function describeForecastSpan(layerConfig, frameCount, forecastStepHours) {
     layerConfig, frameCount, new Date(), getForecastFrameStride(layerConfig, forecastStepHours),
   ).length;
   const hours = (frames - 1) * forecastStepHours;
-  const span = hours < 48 ? `${hours} hours` : `${Number((hours / 24).toFixed(1))} days`;
+  const span = hours < 48 ? `${formatNumber(hours, locale)} hours` : `${formatNumber(Number((hours / 24).toFixed(1)), locale)} days`;
   if (frames < 2) return 'One frame shows the start of this forecast.';
-  const reach = `${frames} frames play the next ${span}.`;
+  const reach = `${formatNumber(frames, locale)} frames play the next ${span}.`;
   return frames < frameCount ? `${reach} BOM forecasts this layer fewer days ahead.` : reach;
 }
 const normalizeStartupPlayback = (value) => STARTUP_PLAYBACK_OPTIONS.some(([mode]) => mode === value) ? value : 'loop';
@@ -221,7 +225,7 @@ const BASEMAP_PROVIDER_STYLES = {
   },
   bom: {
     default: {
-      name: 'BOM Default',
+      name: 'BOM default',
       baseUrl: 'https://api.bom.gov.au/apikey/v1/mapping/basemaps/basemap_default/MapServer/tile/{z}/{y}/{x}?blankTile=false',
       labelsUrl: null,
       attribution: BOM_ATTRIBUTION,
@@ -229,7 +233,7 @@ const BASEMAP_PROVIDER_STYLES = {
       maxNativeZoom: MAX_BOM_MAPSERVER_NATIVE_ZOOM,
     },
     dark: {
-      name: 'BOM Dark',
+      name: 'BOM dark',
       baseUrl: 'https://api.bom.gov.au/apikey/v1/mapping/basemaps/basemap_dark/MapServer/tile/{z}/{y}/{x}?blankTile=false',
       labelsUrl: null,
       attribution: BOM_ATTRIBUTION,
@@ -658,7 +662,8 @@ const LEAFLET_CSS = `
 .bom-range-label{color:var(--bom-text);background:var(--bom-surface);border-radius:3px;font:11px/20px var(--bom-font-family);text-align:center;white-space:nowrap;pointer-events:none}
 .bom-radar-station{pointer-events:none}
 .bom-radar-station::before{content:'';position:absolute;left:2px;top:2px;width:8px;height:8px;border:2px solid #fff;border-radius:50%;background:#374151;box-shadow:0 0 2px #000}
-.bom-radar-station span{position:absolute;left:6px;top:16px;transform:translateX(-50%);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 5px;border-radius:3px;color:var(--bom-text);background:var(--bom-surface);font:11px/18px var(--bom-font-family)}
+.card-content.has-fallback-radar .bom-radar-station span{display:none}
+.bom-radar-station span{position:absolute;left:6px;top:16px;transform:translateX(-50%);width:max-content;max-width:min(220px,65cqw);white-space:normal;text-align:center;text-wrap:balance;padding:2px 5px;border-radius:3px;color:var(--bom-text);background:var(--bom-surface);font:12px/17px var(--bom-font-family)}
 .bom-recenter-control{border:none}
 .bom-recenter-button{appearance:none;-webkit-appearance:none;background:transparent;color:var(--bom-text);width:var(--bom-control-size);height:var(--bom-control-size);padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:var(--bom-control-radius);cursor:pointer;transition:background 0.15s,color 0.15s,opacity 0.15s}
 .bom-recenter-button svg{width:16px;height:16px}
@@ -704,7 +709,10 @@ ha-card {
 .card-content {
   /* Resolve opacity here, beneath the per-card config on ha-card. */
   --bom-chrome-background: color-mix(in srgb, var(--bom-surface) calc(94% * var(--bom-chrome-opacity, 1)), transparent);
+  --bom-text-background: color-mix(in srgb, var(--bom-surface) max(90%, calc(94% * var(--bom-chrome-opacity, 1))), transparent);
   --bom-control-size: 36px;
+  /* Classic radar's attached playback bar: controls, padding and top rule. */
+  --bom-station-bar-height: calc(var(--bom-control-size) + 5px);
   --bom-control-radius: 10px;
   --bom-badge-radius: 8px;
   --bom-bar-radius: 10px;
@@ -801,12 +809,28 @@ ha-card {
   width: 15px;
   height: 15px;
 }
-.play-btn:hover {
+.play-btn:disabled { opacity: 0.45; cursor: default; }
+.play-btn:enabled:hover {
   color: var(--bom-text);
 }
-.play-btn:active {
+.play-btn:enabled:active {
   transform: scale(0.92);
 }
+
+.station-range-switch {
+  height: var(--bom-control-size);
+  min-width: 44px;
+  border: 0;
+  border-radius: var(--bom-control-radius);
+  background: transparent;
+  color: var(--bom-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.station-range-switch option { color: var(--bom-text); background: var(--bom-surface); }
 
 /* Timeline */
 .timeline {
@@ -815,57 +839,56 @@ ha-card {
   display: flex;
   align-items: center;
   gap: 3px;
-  height: var(--bom-control-size);
-  padding: 0 2px;
+  /* Extend the target above the desktop bar without moving its centre line. */
+  box-sizing: border-box;
+  height: 44px;
+  margin-top: calc(var(--bom-control-size) - 44px);
+  padding-top: calc(44px - var(--bom-control-size));
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
+/* The optional drag handle takes over horizontal swipes on the timeline. */
+.card-content.has-scrubber .timeline { touch-action: none; }
+.timeline[aria-disabled="true"] { cursor: default; }
 .frame-dot {
-  appearance: none;
-  -webkit-appearance: none;
   flex: 1;
   min-width: 0;
-  height: 100%;
-  border-radius: var(--bom-track-radius);
-  border: 0;
-  padding: 0;
-  background: transparent;
-  cursor: pointer;
-  position: relative;
-}
-.frame-dot::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: calc(50% - 1.5px);
   height: 3px;
   border-radius: var(--bom-track-radius);
+  position: relative;
   background: var(--bom-track);
-  transition: background 0.15s;
+  pointer-events: none;
 }
-.frame-dot:not([aria-disabled="true"]):hover::after { background: var(--bom-muted); }
-.play-btn:focus-visible, .frame-dot:focus-visible, .bom-layer-option:focus-visible,
+.play-btn:focus-visible, .station-range-switch:focus-visible, .timeline:focus-visible, .bom-layer-option:focus-visible,
 .bom-layer-close:focus-visible, .bom-layer-body:focus-visible {
-  outline: 2px solid var(--bom-ui-accent-color, #F8FAFC);
+  outline: 2px solid var(--bom-text);
   outline-offset: 2px;
 }
-.frame-dot.active::after {
-  background: var(--bom-ui-accent-color, #F8FAFC);
-  top: calc(50% - 2.5px);
+.timeline:focus-visible { outline-offset: -3px; }
+.frame-dot.active {
   height: 5px;
+  background: var(--bom-ui-accent-color);
 }
-.frame-dot.past::after {
-  background: color-mix(in srgb, var(--bom-ui-accent-color, #F8FAFC) 25%, transparent);
+/* Optional drag handle (show_scrubber): a small dot in the accent colour. */
+.card-content.has-scrubber .frame-dot.active::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bom-ui-accent-color);
+  box-shadow: 0 0 0 2px var(--bom-surface);
 }
+.frame-dot.past {
+  background: color-mix(in srgb, var(--bom-ui-accent-color) 25%, transparent);
+}
+.frame-dot.pending { opacity: 0.45; }
 .frame-dot.unavailable {
-  cursor: default;
-}
-.frame-dot.pending {
-  cursor: progress;
-}
-.frame-dot.pending::after {
-  opacity: 0.45;
-}
-.frame-dot.unavailable::after {
   background: repeating-linear-gradient(90deg, var(--bom-track) 0 2px, transparent 2px 4px);
 }
 
@@ -873,16 +896,15 @@ ha-card {
 .radar-status {
   position: absolute;
   left: 8px;
-  bottom: 8px;
+  bottom: calc(8px + var(--bom-status-credit-inset, 0px));
   z-index: 4;
   display: block;
   max-width: calc(100% - 16px);
   box-sizing: border-box;
   padding: 3px 9px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  background: var(--bom-chrome-background);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  background: var(--bom-text-background);
   border: 1px solid var(--bom-border);
   border-radius: var(--bom-badge-radius);
   box-shadow: var(--bom-shadow);
@@ -907,10 +929,15 @@ ha-card {
   background: var(--bom-error);
 }
 .card-content.has-playback .radar-status {
-  bottom: calc(var(--bom-control-size) + 20px);
+  bottom: calc(var(--bom-control-size) + 20px + var(--bom-status-credit-inset, 0px));
+}
+/* An automatic-height Classic card keeps room below the map for its bar,
+   including while the national map stands in, so the status clears that too. */
+.card-content.is-auto-height.has-playback:not(.is-station) .radar-status {
+  bottom: calc(var(--bom-station-bar-height) + var(--bom-control-size) + 20px + var(--bom-status-credit-inset, 0px));
 }
 .card-content.has-stale-radar .time-label {
-  color: var(--warning-color, #e59b0c);
+  color: var(--bom-text);
 }
 
 /* Station imagery: BOM's square product at its native aspect ratio,
@@ -936,8 +963,27 @@ ha-card {
   height: auto;
   aspect-ratio: 1 / 1;
 }
+/* HA sets layout to panel for the single card in a panel view. */
+:host([data-layout="panel"]) .card-content.is-auto-height {
+  --bom-panel-footer: 0px;
+  --bom-panel-title: 0px;
+  width: min(100%, max(1px, calc(100dvh - var(--header-height, 0px) - var(--bom-panel-footer) - var(--bom-panel-title))));
+  margin-inline: auto;
+}
+:host([data-layout="panel"]) .card-content.is-auto-height.has-playback {
+  --bom-panel-footer: var(--bom-station-bar-height);
+}
+:host([data-layout="panel"]) .card-content.is-auto-height.has-station-label-inset {
+  --bom-panel-title: var(--bom-station-label-inset, 40px);
+}
+/* A size saved in the dashboard gives the card a fixed slot. The picture
+   shrinks to fit it, so the playback bar stays inside the card. */
+:host([data-slot-fit]) .card-content.is-auto-height {
+  width: min(100%, var(--bom-slot-size));
+  margin-inline: auto;
+}
 .card-content.is-auto-height.has-playback {
-  padding-bottom: calc(var(--bom-control-size) + 16px);
+  padding-bottom: var(--bom-station-bar-height);
 }
 .card-content.is-auto-height.has-station-label-inset {
   padding-top: var(--bom-station-label-inset, 40px);
@@ -951,7 +997,19 @@ ha-card {
   container-type: size;
 }
 .card-content.has-playback .station-viewport {
-  bottom: calc(var(--bom-control-size) + 16px);
+  bottom: var(--bom-station-bar-height);
+}
+/* Classic radar: the playback bar is attached beneath the picture, full width,
+   rather than floating over a map. */
+.card-content.is-station .controls {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 2px 10px;
+  border: 0;
+  border-top: 1px solid var(--bom-divider);
+  border-radius: 0;
+  box-shadow: none;
 }
 .station-box {
   position: absolute;
@@ -974,14 +1032,20 @@ ha-card {
 /* Time label */
 .time-label {
   color: var(--bom-text);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   min-width: 38px;
   text-align: right;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
-  letter-spacing: 0.3px;
+  white-space: nowrap;
 }
+.controls:has(.station-range-switch) { column-gap:8px; }
+ha-card[data-translucent] :is(.station-range-switch,.time-label) {
+  background:var(--bom-text-background);
+  border-radius:var(--bom-badge-radius);
+}
+ha-card[data-translucent] .time-label { padding:3px 5px; }
 
 /* Layer label */
 .layer-badge {
@@ -992,10 +1056,9 @@ ha-card {
   padding: 3px 9px;
   max-width: calc(100% - var(--bom-control-size) - 40px);
   box-sizing: border-box;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  background: var(--bom-chrome-background);
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  background: var(--bom-text-background);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   border-radius: var(--bom-badge-radius);
@@ -1005,6 +1068,9 @@ ha-card {
   font-weight: 500;
   pointer-events: none;
 }
+.station-badge { max-width:calc(100% - 16px); }
+.station-badge span { display:inline-block; }
+.station-badge span:last-child { color:color-mix(in srgb,var(--bom-muted) 75%,var(--bom-text)); }
 .card-content:has(.bom-layer-panel.is-open, .bom-key-panel:not([hidden])) .layer-badge {
   visibility: hidden;
 }
@@ -1027,12 +1093,12 @@ ha-card {
   box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
 }
 .legend-open { position:absolute;top:0;left:0;right:0;height:12px;padding:0;border:0;background:none;cursor:pointer;pointer-events:auto; }
-.legend-open:focus-visible { outline:2px solid var(--bom-ui-accent-color,#F8FAFC);outline-offset:-2px; }
+.legend-open:focus-visible { outline:2px solid var(--bom-text);outline-offset:-2px; }
 .bom-key-cluster { display: flex; flex-direction: column; }
 .bom-key-button[hidden], .bom-key-panel[hidden] { display: none; }
 .leaflet-control-zoom a:focus-visible, .bom-recenter-button:focus-visible,
 .bom-layer-button:focus-visible, .bom-key-close:focus-visible, .bom-key-body:focus-visible {
-  outline: 2px solid var(--bom-ui-accent-color, #F8FAFC);
+  outline: 2px solid var(--bom-text);
   outline-offset: 2px;
 }
 .bom-layer-panel, .bom-key-panel {
@@ -1068,6 +1134,15 @@ ha-card {
 }
 @media (pointer: coarse) {
   .card-content { --bom-control-size: 44px; }
+  .entity-marker .entity-marker-button { width:44px; height:44px; margin:-6px; }
+  .legend-open {
+    --legend-target-end:calc(100% - var(--bom-control-size) - 16px);
+    height:44px;
+    clip-path:polygon(0 0,100% 0,100% 12px,var(--legend-target-end) 12px,var(--legend-target-end) 100%,0 100%);
+  }
+  .has-short-toolbar .legend-open { --legend-target-end:44px; }
+  .leaflet-control-attribution a { position:relative; }
+  .leaflet-control-attribution a::after { content:''; position:absolute; left:50%; bottom:-4px; width:44px; height:44px; transform:translateX(-50%); }
   .bom-key-close { width: 44px; height: 44px; }
   .bom-layer-option { min-height: 44px; }
 }
@@ -1117,6 +1192,26 @@ ha-card {
   text-align: center;
 }
 
+.entity-marker-button {
+  box-sizing: border-box;
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  overflow: hidden;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #31516c;
+  color: white;
+  box-shadow: 0 0 0 1px #162734, 0 1px 4px #0007;
+  font: 650 12px/1 var(--bom-font-family);
+  pointer-events: auto;
+  cursor: pointer;
+}
+.entity-marker-button img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.entity-marker-button:focus-visible { outline: 3px solid #ffcb41; outline-offset: 2px; }
 /* Home marker */
 .marker-dot {
   position: absolute;
@@ -1164,9 +1259,9 @@ ha-card {
 }
 @media (prefers-reduced-motion: reduce) {
   .card-content.is-idle :is(.leaflet-top.leaflet-right, .controls, .layer-badge, .leaflet-control-attribution) { transition: none; }
-  .play-btn, .frame-dot::after, .loading-overlay,
+  .play-btn, .loading-overlay,
   .bom-layer-button, .bom-recenter-button, .leaflet-control-zoom a { transition: none; }
-  .play-btn:active { transform: none; }
+  .play-btn:enabled:active { transform: none; }
   .marker-dot::after { animation: none; }
 }
 
@@ -1211,6 +1306,7 @@ async function getLayerTimestamps(layerConfig, count = 9, isCurrent, frameStride
     cacheKey: `${layerConfig.id}\u0000${layerConfig.tileMatrixSet}`,
     timestamps,
     stepMinutes: layerConfig.fallbackStepMinutes || 5,
+    singleObservation: layerConfig.timeMode === 'past',
     isCurrent,
   });
 }
@@ -1289,17 +1385,15 @@ function sameStationAvailability(a, b) {
 
 const COMPANION_INSTALL_URL = 'https://github.com/AshtonAU/bom-radar-card/blob/main/companion/README.md';
 
-function describeStationProductValue(value) {
-  const parsed = parseStationProductId(value);
-  const station = parsed ? getRadarStation(parsed.radarId) : null;
-  return station ? `${station.name} ${parsed.radiusKm} km` : normalizeStationProductValue(value);
+function stationLabel(station, locale) {
+  return `${station.name} · ${formatNumber(station.radiusKm, locale)} km`;
 }
 
-function describeUnsupportedStationProduct(value) {
+function describeUnsupportedStationProduct(value, locale) {
   const parsed = parseStationProductId(value);
   const station = parsed ? getRadarStation(parsed.radarId) : null;
-  if (station) return `BOM doesn't publish a ${parsed.radiusKm} km station product for ${station.name}.`;
-  return `${normalizeStationProductValue(value)} isn't one of BOM's standard station rain products (64, 128, 256 or 512 km).`;
+  if (station) return `BOM does not offer ${formatNumber(parsed.radiusKm, locale)} km for ${station.name}.`;
+  return 'This station and range are unavailable.';
 }
 
 const warnedStationProducts = new Set();
@@ -1322,7 +1416,7 @@ function describeUnusableRadarStation(value) {
     const replacement = getRadarStation(retired.replacedBy);
     return `BOM has retired the ${retired.name} radar${replacement ? ` (replaced by ${replacement.name})` : ''}.`;
   }
-  return `Radar ID ${String(value).trim()} is not in BOM's current radar list.`;
+  return `BOM does not list this station.`;
 }
 
 function warnUnusableRadarStation(value) {
@@ -1515,9 +1609,11 @@ class BomRadarCard extends HTMLElement {
     this._initialized = false;
     this._updateTimer = null;
     this._lastRefreshAt = null;
-    this._pageVisibilityHandler = null;
+    this._pageVisibilityHandler = () => this._handlePageVisibilityChange();
     this._resizeObserver = null;
     this._visibilityObserver = null;
+    this._inViewport = true;
+    this._basemapUnavailable = false;
     this._windowResizeHandler = null;
     this._windowScrollHandler = null;
     this._panelPointerHandler = null;
@@ -1544,11 +1640,15 @@ class BomRadarCard extends HTMLElement {
     this._radarUpdateFailed = false;
     this._radarCommittedAt = null;
     this._radarFrameSyncQueued = false;
+    this._scrubFraction = null;
     this._controlsReady = false;
     // Optional station imagery: which source is committed ('mosaic' or
     // 'station') and why station imagery is not shown, if it is not.
     this._committedSource = null;
+    this._stationRangeOverride = null;
+    this._stationRequest = null;
     this._stationScene = null;
+    this._pendingStationScene = null;
     this._stationTimer = null;
     this._stationRetryTimer = null;
     this._stationFresh = false;
@@ -1561,6 +1661,7 @@ class BomRadarCard extends HTMLElement {
   }
 
   connectedCallback() {
+    this.ownerDocument?.addEventListener?.('visibilitychange', this._pageVisibilityHandler);
     this._stopThemeObserver?.();
     this._stopThemeObserver = observeUiTheme(this, () => this._hass, () => this._config.ui_theme);
     this._initIfReady();
@@ -1572,7 +1673,7 @@ class BomRadarCard extends HTMLElement {
 
   _initIfReady() {
     if (!this.isConnected || this._initialized || this._map || !this._hass || !this._hasConfig()) return;
-    if (this._initRetryTimer !== null) return;
+    if (this._initRetryTimer !== null || (this._initFailures && this._isPageHidden())) return;
     this._init();
   }
 
@@ -1588,7 +1689,7 @@ class BomRadarCard extends HTMLElement {
   // on every state change.
   _scheduleInitRetry() {
     this._initFailures += 1;
-    if (this._initFailures < 2) return;
+    if (this._initFailures < 2 || this._isPageHidden()) return;
     const delay = Math.min(INIT_RETRY_MAX_MS, INIT_RETRY_BASE_MS * 2 ** (this._initFailures - 2));
     this._initRetryTimer = setTimeout(() => {
       this._initRetryTimer = null;
@@ -1607,7 +1708,7 @@ class BomRadarCard extends HTMLElement {
   }
 
   _getStationProduct() {
-    return getStationProduct(this._config.station_product);
+    return getStationProduct(this._stationRangeOverride ?? this._config.station_product);
   }
 
   // Station mode centres any fallback mosaic on the configured product's radar.
@@ -1639,9 +1740,53 @@ class BomRadarCard extends HTMLElement {
       return;
     }
     this._initIfReady();
-    if (this._lightning) {
-      this._lightning.updateHass(hass);
+    this._syncLightning();
+    this._syncEntityMarkers();
+  }
+
+  _warnMarkerEntities() {
+    if (this._warnedMarkerEntities) return;
+    this._warnedMarkerEntities = true;
+    console.warn('BOM Radar Card: Ignoring invalid or missing entries in entities. Check the entity IDs, names and hex colours.');
+  }
+
+  _syncEntityMarkers() {
+    if (!this._map || !this._config.entities?.length) return;
+    if (this._committedSource === 'station') {
+      this._entityMarkers?.destroy();
+      this._entityMarkers = null;
+      return;
     }
+    // Wait for the selected Classic product or its national fallback at startup.
+    if (!this._committedSource && this._getStationProduct() && !this._controlsReady) return;
+    this._entityMarkers ??= new EntityMarkers(this._L, this._map, this._config.entities, this);
+    this._entityMarkers.update(this._hass?.states, () => this._warnMarkerEntities());
+  }
+
+  _syncLightning() {
+    if (!this._map || !this._config.show_lightning) return;
+    const credits = this._config.show_attribution && this._map.attributionControl;
+    if (!isBlitzortungLoaded(this._hass)) {
+      if (this._lightning) {
+        this._lightning.destroy();
+        this._lightning = null;
+        if (credits) credits.removeAttribution(LIGHTNING_ATTRIBUTION);
+        this._syncMapToolbar();
+      }
+      return;
+    }
+    if (this._lightning) {
+      this._lightning.updateHass(this._hass);
+      return;
+    }
+    this._lightning = new LightningOverlay(this._L, this._map, {
+      fadeMinutes: this._config.lightning_fade_minutes,
+      pulse: this._config.lightning_pulse,
+      dotSize: this._config.lightning_dot_size,
+    });
+    this._lightning.start(this._hass);
+    if (credits) credits.addAttribution(LIGHTNING_ATTRIBUTION);
+    this._syncMapToolbar();
   }
 
   setConfig(config) {
@@ -1655,7 +1800,8 @@ class BomRadarCard extends HTMLElement {
     const stationProductValue = normalizeStationProductValue(config.station_product);
     const stationProduct = getStationProduct(stationProductValue);
     if (stationProductValue && !stationProduct) warnUnsupportedStationProduct(stationProductValue);
-    const startupPlayback = normalizeStartupPlayback(config.startup_playback);
+    const startupPlayback = config.startup_playback === undefined && prefersReducedMotion()
+      ? 'paused' : normalizeStartupPlayback(config.startup_playback);
     const resetPlayback = !this._hasConfig() || startupPlayback !== this._config.startup_playback;
     const basemapProvider = getBasemapProvider(config);
     const darkBasemap = config.dark_basemap !== false;
@@ -1667,6 +1813,8 @@ class BomRadarCard extends HTMLElement {
     const nextConfig = {
       radar_station: station?.id ?? null,
       station_product: stationProduct?.id ?? null,
+      show_range_switch: config.show_range_switch !== false,
+      show_scrubber: config.show_scrubber === true,
       station_product_unsupported: stationProductValue && !stationProduct ? stationProductValue : null,
       show_range_rings: config.show_range_rings === true,
       center_latitude: parseOptionalFiniteNumber(config.center_latitude),
@@ -1706,6 +1854,7 @@ class BomRadarCard extends HTMLElement {
       basemap_style: basemapStyle,
       basemap_api_key: config.basemap_api_key,
       carto_api_key: config.carto_api_key,
+      entities: normalizeMarkerEntities(config.entities, () => this._warnMarkerEntities()),
       marker_latitude: parseOptionalFiniteNumber(config.marker_latitude),
       marker_longitude: parseOptionalFiniteNumber(config.marker_longitude),
       radar_opacity: clampNumber(config.radar_opacity, 0.7, 0.1, 1),
@@ -1727,6 +1876,7 @@ class BomRadarCard extends HTMLElement {
     const signature = getConfigSignature(nextConfig);
     if (signature !== null && signature === this._configSignature && (this._initialized || this._map)) return;
     this._configSignature = signature;
+    if (nextConfig.station_product !== this._config.station_product || !nextConfig.show_range_switch) this._stationRangeOverride = null;
     this._config = nextConfig;
     // A new config is a fresh start for a card that could not initialise.
     this._clearInitRetry();
@@ -1777,6 +1927,60 @@ class BomRadarCard extends HTMLElement {
     this._initIfReady();
   }
 
+  // HA can assign the layout after the first render when loading a dashboard.
+  set layout(value) {
+    if (value == null) delete this.dataset.layout;
+    else this.dataset.layout = value;
+    this._syncSlotFit();
+  }
+
+  // The nearest ancestor that lays the card out as a box. Home Assistant wraps
+  // each card in elements that have no box of their own.
+  _getLayoutSlot() {
+    let element = this.parentElement;
+    for (let depth = 0; element && depth < 4; depth += 1) {
+      const display = getComputedStyle(element).display;
+      if (display !== 'inline' && display !== 'contents') return element;
+      element = element.parentElement;
+    }
+    return null;
+  }
+
+  // A Sections dashboard keeps a card at the size someone dragged it to, even
+  // when the radar picture needs more room. Fit the square to that slot
+  // rather than spilling over the cards below. A panel view has its own rule.
+  _syncSlotFit() {
+    const content = this.shadowRoot?.querySelector('.card-content');
+    const map = this.shadowRoot?.getElementById('map');
+    const slot = this._getLayoutSlot();
+    let size = null;
+    if (content && map && slot && this._config?.map_height_auto && this.layout !== 'panel') {
+      const card = this.getBoundingClientRect();
+      const picture = map.getBoundingClientRect();
+      // The width the picture takes when nothing limits it: the card inside its border.
+      const frame = content.parentElement ? getComputedStyle(content.parentElement) : null;
+      const natural = card.width - (parseFloat(frame?.borderLeftWidth) || 0) - (parseFloat(frame?.borderRightWidth) || 0);
+      // Everything that is not the picture: title band, playback bar, borders.
+      const available = slot.getBoundingClientRect().height - (card.height - picture.height);
+      if (picture.height > 0 && natural > 0 && available >= MIN_SLOT_PICTURE_SIZE && available < natural - 1) {
+        size = `${Math.floor(available)}px`;
+      }
+    }
+    if (size === null) {
+      if (this.dataset.slotFit === undefined) return;
+      delete this.dataset.slotFit;
+      content?.style.removeProperty('--bom-slot-size');
+      return;
+    }
+    // A re-render replaces the content element, so the size is always reapplied.
+    this.dataset.slotFit = size;
+    content.style.setProperty('--bom-slot-size', size);
+  }
+
+  get layout() {
+    return this.dataset.layout;
+  }
+
   getCardSize() {
     return Math.ceil(this._getEstimatedCardHeight() / 50);
   }
@@ -1806,18 +2010,19 @@ class BomRadarCard extends HTMLElement {
 
     replaceShadowContentPreservingCardMod(this.shadowRoot, `
       <style>${LEAFLET_CSS}${CARD_CSS}</style>
-      <ha-card style="--bom-card-radius:${this._config.square_style ? '0px' : 'var(--ha-card-border-radius, var(--ha-border-radius-lg, 12px))'}; --bom-chrome-opacity:${this._config.chrome_opacity}; --bom-ui-accent-color:${this._config.accent_color || 'var(--bom-default-accent)'}; --bom-map-accent-color:${this._config.location_color || `var(--accent-color, ${DEFAULT_ACCENT_COLOR})`}">
-        <div class="card-content${this._config.square_style ? ' is-square' : ''}${this._config.show_playback ? ' has-playback' : ''}${this._config.map_height_auto ? ' is-auto-height' : ''}">
+      <ha-card${this._config.chrome_opacity < 0.9 ? ' data-translucent' : ''} style="--bom-card-radius:${this._config.square_style ? '0px' : 'var(--ha-card-border-radius, var(--ha-border-radius-lg, 12px))'}; --bom-chrome-opacity:${this._config.chrome_opacity}; --bom-ui-accent-color:${this._config.accent_color || 'var(--bom-default-accent)'}; --bom-map-accent-color:${this._config.location_color || `var(--accent-color, ${DEFAULT_ACCENT_COLOR})`}">
+        <div class="card-content${this._config.square_style ? ' is-square' : ''}${this._config.show_playback ? ' has-playback' : ''}${this._config.show_scrubber ? ' has-scrubber' : ''}${this._config.map_height_auto ? ' is-auto-height' : ''}">
+          <div role="status" aria-atomic="true" id="radar-announcement"></div>
           <div id="map"${this._config.map_height_auto ? '' : ` style="height: ${this._config.map_height}px"`}></div>
           <div class="loading-overlay" id="loading">
             <div class="spinner"></div>
-            <div class="loading-text">Loading BOM weather data</div>
+            <div class="loading-text">Loading weather map</div>
           </div>
           ${this._config.show_playback ? `
           <div class="controls">
-            <button class="play-btn" id="play-btn" type="button" aria-label="${this._playing ? 'Pause animation' : 'Play animation'}">${this._playing ? ICON_PAUSE : ICON_PLAY}</button>
-            <div class="timeline" id="timeline"></div>
-            <span class="time-label" id="time-label">--:--</span>
+            <button class="play-btn" id="play-btn" type="button" disabled aria-label="Play animation">${ICON_PLAY}</button>
+            <div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="Playback position" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1" aria-valuetext="No frames available" aria-disabled="true"></div>
+            <span class="time-label" id="time-label"></span>
           </div>` : ''}
         </div>
       </ha-card>
@@ -1850,7 +2055,7 @@ class BomRadarCard extends HTMLElement {
       console.error('BOM Radar Card: Failed to initialize', err);
       const loading = this.shadowRoot.getElementById('loading');
       if (loading) {
-        loading.innerHTML = `<div class="error-text">Failed to load BOM weather data</div>`;
+        loading.innerHTML = `<div class="error-text">Could not load the weather map</div>`;
       }
       this._scheduleInitRetry();
     }
@@ -1910,7 +2115,9 @@ class BomRadarCard extends HTMLElement {
     if (basemapConfig.maxNativeZoom) {
       baseLayerOptions.maxNativeZoom = basemapConfig.maxNativeZoom;
     }
-    L.tileLayer(basemapConfig.baseUrl, baseLayerOptions).addTo(this._map);
+    const baseLayer = L.tileLayer(basemapConfig.baseUrl, baseLayerOptions);
+    this._trackBasemap(baseLayer);
+    baseLayer.addTo(this._map);
 
     // Load radar data (middle layer). If no usable imagery arrives, the card
     // still finishes setting up so its unavailable state is visible and the
@@ -1949,25 +2156,15 @@ class BomRadarCard extends HTMLElement {
         iconSize: [24, 24],
         iconAnchor: [12, 12],
       });
-      L.marker([mLat, mLon], { icon, interactive: false }).addTo(this._map);
+      L.marker([mLat, mLon], { icon, interactive: false, keyboard: false }).addTo(this._map);
     }
 
-    // Lightning overlay (optional; requires the Blitzortung integration)
-    if (this._config.show_lightning && isBlitzortungLoaded(this._hass)) {
-      this._lightning = new LightningOverlay(L, this._map, {
-        fadeMinutes: this._config.lightning_fade_minutes,
-        pulse: this._config.lightning_pulse,
-        dotSize: this._config.lightning_dot_size,
-      });
-      this._lightning.start(this._hass);
-      if (this._config.show_attribution && this._map.attributionControl) {
-        this._map.attributionControl.addAttribution(LIGHTNING_ATTRIBUTION);
-      }
-    }
+    this._syncLightning();
 
     // Credits can wrap or gain another provider after the base layer is added.
     this._syncMapToolbar();
     this._setupControls();
+    this._syncEntityMarkers();
     if (this._playing) this._startAnimation();
 
     // Auto-refresh every 5 minutes
@@ -1978,8 +2175,6 @@ class BomRadarCard extends HTMLElement {
         () => (this._isPageHidden() ? undefined : this._refreshStation()), STATION_POLL_MS,
       );
     }
-    this._pageVisibilityHandler = () => this._handlePageVisibilityChange();
-    this.ownerDocument?.addEventListener?.('visibilitychange', this._pageVisibilityHandler);
 
     // Pause animation during map interaction
     this._map.on('movestart', () => {
@@ -2014,6 +2209,7 @@ class BomRadarCard extends HTMLElement {
 
     // Handle resize
     this._resizeObserver = new ResizeObserver(() => {
+      this._syncSlotFit();
       this._scheduleMapResize();
       this._syncMapToolbar();
       this._fitLayerSwitcherPanel();
@@ -2021,15 +2217,28 @@ class BomRadarCard extends HTMLElement {
     // Leaflet measures clientWidth/clientHeight (the padding box), so observe
     // the border box rather than missing padding-only responsive changes.
     this._resizeObserver.observe(container, { box: 'border-box' });
+    // The dashboard slot and the card's own chrome decide whether the picture must shrink.
+    const content = this.shadowRoot.querySelector('.card-content');
+    if (content) this._resizeObserver.observe(content, { box: 'border-box' });
+    const slot = this._getLayoutSlot();
+    if (slot) this._resizeObserver.observe(slot, { box: 'border-box' });
     const credits = this.shadowRoot.querySelector('.leaflet-control-attribution');
     if (credits) this._resizeObserver.observe(credits, { box: 'border-box' });
     if (typeof IntersectionObserver === 'function') {
       this._visibilityObserver = new IntersectionObserver((entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
+        const visible = entries.at(-1)?.isIntersecting;
+        if (visible === undefined || !this._isCurrentInit(initToken)) return;
+        const changed = visible !== this._inViewport;
+        this._inViewport = visible;
+        if (!visible) {
+          this._stopAnimation();
+          return;
+        }
+        if (changed && this._playing) this._startAnimation();
         this._scheduleMapResize();
         this._fitLayerSwitcherPanel();
       });
-      this._visibilityObserver.observe(container);
+      this._visibilityObserver.observe(this);
     }
     this._windowResizeHandler = () => {
       this._scheduleMapResize();
@@ -2168,14 +2377,14 @@ class BomRadarCard extends HTMLElement {
       }).addTo(group);
       L.marker(getRangeRingLabelPosition(station, km), {
         pane: RADAR_RANGE_PANE, interactive: false, keyboard: false, zIndexOffset: 1000,
-        icon: L.divIcon({ className: 'bom-range-label', html: `${km} km`, iconSize: [52, 20], iconAnchor: [26, 10] }),
+        icon: L.divIcon({ className: 'bom-range-label', html: `${formatNumber(km, this._hass?.locale)} km`, iconSize: [52, 20], iconAnchor: [26, 10] }),
       }).addTo(group);
     }
     L.marker(center, {
       pane: RADAR_RANGE_PANE, interactive: false, keyboard: false, zIndexOffset: 1000,
       icon: L.divIcon({
         className: 'bom-radar-station',
-        html: `<span>${escapeHtml(station.name)} · national mosaic</span>`,
+        html: `<span>${escapeHtml(station.name)} · National map</span>`,
         iconSize: [12, 12], iconAnchor: [6, 6],
       }),
     }).addTo(group);
@@ -2201,8 +2410,8 @@ class BomRadarCard extends HTMLElement {
       button.type = 'button';
       button.innerHTML = ICON_RECENTER;
       const station = this._getSelectedRadarStation();
-      button.title = station ? `Recenter to ${station.name}`
-        : this._config.lock_map ? 'Recenter to starting location' : 'Recenter to home location';
+      button.title = station ? `Centre on ${station.name}`
+        : this._config.lock_map ? 'Return to starting location' : 'Return to home location';
       button.setAttribute('aria-label', button.title);
 
       L.DomEvent.disableClickPropagation(container);
@@ -2241,7 +2450,7 @@ class BomRadarCard extends HTMLElement {
       title.textContent = 'Weather layers';
       const groups = getGroupedLayerEntries(this._config.enabled_layers || DEFAULT_ENABLED_LAYERS);
       const count = L.DomUtil.create('span', 'bom-layer-count', header);
-      count.textContent = `${groups.reduce((total, group) => total + group.entries.length, 0)} available`;
+      count.textContent = `${formatNumber(groups.reduce((total, group) => total + group.entries.length, 0), this._hass?.locale)} available`;
       const close = L.DomUtil.create('button', 'bom-layer-close', header);
       close.type = 'button';
       close.textContent = '×';
@@ -2263,7 +2472,7 @@ class BomRadarCard extends HTMLElement {
           option.type = 'button';
           option.dataset.layer = key;
           option.innerHTML = `
-            <span class="bom-layer-option-name">${layer.name}</span>
+            <span class="bom-layer-option-name">${formatLabelNumbers(layer.name, this._hass?.locale)}</span>
             <span class="bom-layer-option-unit">${['icon', 'level'].includes(layer.unit) ? 'Categories' : layer.unit === 'deg' ? 'Direction' : layer.unit}</span>
             <svg class="bom-layer-selected" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>
           `;
@@ -2416,8 +2625,8 @@ class BomRadarCard extends HTMLElement {
     button.hidden = !legend;
     if (!legend && hadFocus) (this._layerSwitcher?.button || this.shadowRoot.getElementById('map'))?.focus();
     if (!legend || this._legendControl.layerKey === layerKey) return;
-    title.textContent = `${legend.title}${legend.kind === 'categorical' ? '' : ` (${legend.unit})`}`;
-    body.innerHTML = renderLegendBandsHtml(layerKey);
+    title.textContent = `${formatLabelNumbers(legend.title, this._hass?.locale)}${legend.kind === 'categorical' ? '' : ` (${legend.unit})`}`;
+    body.innerHTML = renderLegendBandsHtml(layerKey, this._hass?.locale);
     body.scrollTop = 0;
     panel.dataset.layer = layerKey;
     this._legendControl.layerKey = layerKey;
@@ -2448,6 +2657,7 @@ class BomRadarCard extends HTMLElement {
     content.style.setProperty('--bom-toolbar-height', `${rows * size + 6}px`);
     const topInset = content.classList.contains('has-top-legend') ? 14 : 8;
     const creditHeight = this.shadowRoot.querySelector('.leaflet-control-attribution')?.getBoundingClientRect().height || 18;
+    content.style.setProperty('--bom-status-credit-inset', this._config.show_attribution ? `${creditHeight + 4}px` : '0px');
     const bottomInset = this._config.show_attribution
       ? (this._config.show_playback ? size + 16 : 0) + creditHeight + 16
       : this._config.show_playback ? size + 16 : 8;
@@ -2566,12 +2776,12 @@ class BomRadarCard extends HTMLElement {
       // legend and controls describe the mosaic and are hidden. BOM prints the
       // station, range and time on the picture, so the title is optional here
       // as it is on the national map.
-      const product = this._getStationProduct();
+      const product = getStationProduct(this._stationScene.productId);
       previousLegend?.remove();
       content.classList.remove('has-top-legend');
       this._syncMapToolbar();
       if (this._config.show_layer_label) {
-        map.insertAdjacentHTML('beforebegin', `<div class="layer-badge station-badge">${escapeHtml(`${product.label} · classic radar`)}</div>`);
+        map.insertAdjacentHTML('beforebegin', `<div class="layer-badge station-badge"><span>${escapeHtml(product.name)}</span> <span>${formatNumber(product.radiusKm, this._hass?.locale)} km · Classic radar</span></div>`);
       }
       this._syncLayerBadgeVisibility();
       return;
@@ -2588,12 +2798,12 @@ class BomRadarCard extends HTMLElement {
     this._syncMapToolbar();
 
     if (this._config.show_layer_label) {
-      map.insertAdjacentHTML('beforebegin', `<div class="layer-badge">${layerConfig.name}</div>`);
+      map.insertAdjacentHTML('beforebegin', `<div class="layer-badge">${formatLabelNumbers(layerConfig.name, this._hass?.locale)}</div>`);
     }
     // All products use the same strip node and CSS; refreshes need no new node.
     if (!showLegend || previousLegend?.dataset.layer !== displayedLayerKey) previousLegend?.remove();
     if (showLegend && !content.querySelector('.legend-card')) {
-      map.insertAdjacentHTML('beforebegin', renderLegendHtml(displayedLayerKey));
+      map.insertAdjacentHTML('beforebegin', renderLegendHtml(displayedLayerKey, this._hass?.locale));
     }
     // The first strip renders before the map controls exist. Wire its trigger
     // independently of palette changes so initialization and reconnect work too.
@@ -2603,7 +2813,7 @@ class BomRadarCard extends HTMLElement {
         const trigger = document.createElement('button');
         trigger.type = 'button';
         trigger.className = 'legend-open';
-        trigger.setAttribute('aria-label', `Show ${legendConfig.title} colour key`);
+        trigger.setAttribute('aria-label', `Show colour key · ${formatLabelNumbers(legendConfig.title, this._hass?.locale)}`);
         trigger.setAttribute('aria-controls', 'bom-colour-key');
         trigger.setAttribute('aria-expanded', String(!this._legendControl.panel.hidden));
         trigger.addEventListener('click', () => this._toggleLegendPanel(trigger));
@@ -2669,8 +2879,8 @@ class BomRadarCard extends HTMLElement {
     if (!this._layerSwitcher) return;
     const displayedLayerKey = this._getDisplayedRadarLayerKey();
     const layerConfig = getBomLayerConfig(displayedLayerKey) || BOM_LAYERS.reflectivity;
-    this._layerSwitcher.button.title = `Weather layer: ${layerConfig.name}`;
-    this._layerSwitcher.button.setAttribute('aria-label', `Weather layer: ${layerConfig.name}`);
+    this._layerSwitcher.button.title = `Weather layer · ${formatLabelNumbers(layerConfig.name, this._hass?.locale)}`;
+    this._layerSwitcher.button.setAttribute('aria-label', this._layerSwitcher.button.title);
     this._layerSwitcher.panel.querySelectorAll('.bom-layer-option').forEach((option) => {
       const isActive = option.dataset.layer === displayedLayerKey;
       option.classList.toggle('is-active', isActive);
@@ -2766,6 +2976,10 @@ class BomRadarCard extends HTMLElement {
       if (refreshesCommittedLayer || !this._radarLayers.length) this._markRadarUpdateFailed();
       throw new RadarImageryUnavailableError(layerConfig.name);
     }
+    if (!isCurrent()) {
+      this._removeRadarLayers(result.batch.layers);
+      return false;
+    }
     this._commitRadarFrames(result.batch, result.index);
     this._resumeFrame = null;
     return true;
@@ -2784,6 +2998,7 @@ class BomRadarCard extends HTMLElement {
       // A hidden card (zero-size map) has no view to misrepresent and may need
       // no tiles at all; its frames load normally once it becomes visible.
       readyWhenHidden: true,
+      waitForAll: this._playOnce && kind === 'load',
       createLayer: (index, onFrameStateChange) => createBomTileLayer(
         L, layerConfig.id, layerConfig.tileMatrixSet, timestamps[index], {
           opacity: 0,
@@ -2799,7 +3014,7 @@ class BomRadarCard extends HTMLElement {
 
   async _prepareFrameSet({
     kind, source, layerKey, timestamps, preferredFrame, isCurrent,
-    createLayer, attachLayer = () => {}, afterCreate = () => {}, readyWhenHidden = false,
+    createLayer, attachLayer = () => {}, afterCreate = () => {}, readyWhenHidden = false, waitForAll = false,
   }) {
     // A newer load, rebuild or station update supersedes an older one of the same kind.
     this._cancelPendingRadarFrames(kind);
@@ -2826,6 +3041,7 @@ class BomRadarCard extends HTMLElement {
 
     batch.waiter = createFrameCommitWaiter({
       preferredIndex: preferred,
+      waitForAll,
       getStates: () => (readyWhenHidden && !this._mapHasVisibleArea()
         ? layers.map(() => FRAME_READY) : layers.map(getLayerFrameState)),
     });
@@ -2845,6 +3061,10 @@ class BomRadarCard extends HTMLElement {
   // timestamps and timeline change together.
   _commitRadarFrames(batch, frameIndex) {
     const previousLayers = this._radarLayers;
+    if (this._scrubFraction !== null) {
+      const underPointer = this._frameAtScrubPosition(batch.layers.map(getLayerFrameState));
+      if (underPointer >= 0) frameIndex = underPointer;
+    }
     batch.layers.forEach((layer, index) => {
       layer.setOpacity(index === frameIndex ? this._config.radar_opacity : 0);
     });
@@ -2852,15 +3072,18 @@ class BomRadarCard extends HTMLElement {
     this._timestamps = batch.timestamps;
     this._currentFrame = frameIndex;
     this._committedRadarLayerKey = batch.layerKey;
+    const sourceChanged = this._committedSource !== batch.source;
     this._committedSource = batch.source;
     this._syncStationScene();
+    this._syncStationRangeLabel();
+    if (sourceChanged) this._syncEntityMarkers();
     this._removeRadarLayers(previousLayers);
-    this._radarUpdateFailed = false;
-    this._radarCommittedAt = Date.now();
 
     // A zoom rebuild re-renders the displayed product; product-dependent
     // overlays only change when a load commits (possibly another product).
     if (batch.kind !== 'rebuild') {
+      this._radarUpdateFailed = false;
+      this._radarCommittedAt = Date.now();
       this._syncRadarCoverageLayer();
       this._syncRadarRangeRings();
       this._renderTopOverlays();
@@ -2870,7 +3093,7 @@ class BomRadarCard extends HTMLElement {
     if (this._controlsReady) this._buildTimeline();
     this._updateTimeLabel();
     this._syncRadarStatus();
-    if (this._playing && this._animationTimer) this._startAnimation();
+    if (this._controlsReady && this._playing && (this._animationTimer || !previousLayers.length)) this._startAnimation();
   }
 
   _removeRadarLayers(layers) {
@@ -2900,9 +3123,16 @@ class BomRadarCard extends HTMLElement {
   // that missed a refresh is updated straight away rather than at the next
   // five-minute tick, so a reopened dashboard never sits on old radar.
   _handlePageVisibilityChange() {
-    if (!this._map) return;
     if (this._isPageHidden()) {
+      clearTimeout(this._initRetryTimer);
+      this._initRetryTimer = null;
       this._stopAnimation();
+      clearTimeout(this._stationRetryTimer);
+      this._stationRetryTimer = null;
+      return;
+    }
+    if (!this._controlsReady) {
+      this._initIfReady();
       return;
     }
     if (this._playing) this._startAnimation();
@@ -2912,50 +3142,47 @@ class BomRadarCard extends HTMLElement {
     }
   }
 
-  _disposeStationScene() {
-    const scene = this._stationScene;
+  _disposeStationScene(scene) {
     if (!scene) return;
     [...scene.loaders, ...(scene.pending?.loaders ?? [])].forEach((loader) => loader.dispose());
     scene.pending = null;
     scene.root.remove();
-    this._stationScene = null;
   }
 
-  // Resolves once the scene shows the product's overlays at `version`, the
-  // integration's identifier for their content. An older integration sends
-  // none, and its overlays load once.
-  _ensureStationScene(product, version = null, source = 'integration') {
+  _getStationScene(product, source) {
     const content = this.shadowRoot.querySelector('.card-content');
-    if (!content) return Promise.reject(new Error('Card is not rendered'));
-    if (this._stationScene && (this._stationScene.productId !== product.id ||
-      this._stationScene.source !== source || !content.contains(this._stationScene.root))) {
-      this._disposeStationScene();
-    }
-    if (!this._stationScene) {
-      const root = document.createElement('div');
-      root.className = 'station-scene';
-      root.hidden = true;
-      root.setAttribute('role', 'img');
-      root.setAttribute('aria-label', `${product.label} BOM classic radar imagery`);
-      const viewport = document.createElement('div');
-      viewport.className = 'station-viewport';
-      const box = document.createElement('div');
-      box.className = 'station-box';
-      viewport.appendChild(box);
-      root.appendChild(viewport);
-      const frames = document.createElement('div');
-      frames.className = 'station-frames';
-      // Empty overlay images hold BOM's layer order until the first set loads.
-      const images = this._createStationOverlayImages();
-      STATION_IMAGE_LAYERS_BELOW.forEach((name) => box.appendChild(images[name]));
-      box.appendChild(frames);
-      STATION_IMAGE_LAYERS_ABOVE.forEach((name) => box.appendChild(images[name]));
-      content.appendChild(root);
-      this._stationScene = {
-        productId: product.id, source, root, box, frames, images, loaders: [], shown: false, version: null, pending: null,
-      };
-    }
+    if (!content) throw new Error('Card is not rendered');
     const scene = this._stationScene;
+    if (scene?.productId === product.id && scene.source === source && content.contains(scene.root)) return scene;
+    const root = document.createElement('div');
+    root.className = 'station-scene';
+    root.hidden = true;
+    root.tabIndex = -1;
+    root.setAttribute('role', 'img');
+    root.setAttribute('aria-label', `Classic radar · ${stationLabel(product, this._hass?.locale)}`);
+    const viewport = document.createElement('div');
+    viewport.className = 'station-viewport';
+    const box = document.createElement('div');
+    box.className = 'station-box';
+    viewport.appendChild(box);
+    root.appendChild(viewport);
+    const frames = document.createElement('div');
+    frames.className = 'station-frames';
+    // Empty overlay images hold BOM's layer order until the first set loads.
+    const images = this._createStationOverlayImages();
+    STATION_IMAGE_LAYERS_BELOW.forEach((name) => box.appendChild(images[name]));
+    box.appendChild(frames);
+    STATION_IMAGE_LAYERS_ABOVE.forEach((name) => box.appendChild(images[name]));
+    content.appendChild(root);
+    this._pendingStationScene = {
+      productId: product.id, source, root, box, frames, images, loaders: [], shown: false, version: null, pending: null,
+    };
+    return this._pendingStationScene;
+  }
+
+  // Existing overlays stay visible until a complete new version decodes.
+  _ensureStationScene(scene, product, version = null) {
+    const { source } = scene;
     if (scene.shown && scene.version === version) return Promise.resolve();
     if (scene.pending?.version === version) return scene.pending.ready;
 
@@ -3011,17 +3238,18 @@ class BomRadarCard extends HTMLElement {
     }));
   }
 
-  _createStationFrameLayer(product, frame, onFrameStateChange) {
+  _createStationFrameLayer(scene, product, frame, onFrameStateChange) {
     const image = document.createElement('img');
     image.className = 'station-frame';
     image.alt = '';
     image.style.opacity = '0';
-    this._stationScene.frames.appendChild(image);
-    const direct = this._stationScene.source === 'direct';
+    scene.frames.appendChild(image);
+    const direct = scene.source === 'direct';
     const loader = direct
       ? loadDirectStationImage(getDirectFrameUrl(product.id, frame.id), image, product.size, product.size, STATION_IMAGE_TIMEOUT_MS)
       : loadStationImage(this._hass, getStationApiPath(product, `frames/${frame.id}.png`), image, product.size);
     let state = FRAME_PENDING;
+    let disposed = false;
     const layer = {
       stationFrame: frame,
       getBomFrameState: () => state,
@@ -3030,15 +3258,24 @@ class BomRadarCard extends HTMLElement {
         image.style.opacity = opacity > 0 ? '1' : '0';
         return layer;
       },
+      cancelPending() {
+        if (state !== FRAME_PENDING) return;
+        state = FRAME_FAILED;
+        disposed = true;
+        loader.dispose();
+      },
       dispose() {
+        disposed = true;
         loader.dispose();
         image.remove();
       },
     };
     loader.ready.then(() => {
+      if (disposed) return;
       state = FRAME_READY;
       onFrameStateChange(layer);
     }, () => {
+      if (disposed) return;
       state = FRAME_FAILED;
       // An older frame kept from earlier in this session is gone for good.
       if (direct) reportDirectFrameFailure(product.id, frame.time);
@@ -3049,16 +3286,64 @@ class BomRadarCard extends HTMLElement {
 
   _syncStationScene() {
     const showing = this._committedSource === 'station';
+    const map = this.shadowRoot.getElementById('map');
+    const scene = this._stationScene?.root;
+    const active = this.shadowRoot.activeElement;
+    if (showing) {
+      scene.hidden = false;
+      if (!map.inert) {
+        this._closeLayerSwitcher();
+        this._closeLegendPanel();
+        if (map.contains(active) || this._legendControl?.panel.contains(active) ||
+          this._layerSwitcher?.panel.contains(active) || this.shadowRoot.querySelector('.legend-card')?.contains(active)) {
+          (this.shadowRoot.getElementById('play-btn') || scene).focus({ preventScroll: true });
+        }
+      }
+    }
+    map.inert = showing;
+    map.setAttribute('aria-hidden', String(showing));
+    if (!showing && scene) {
+      if (scene.contains(active)) {
+        if (map.tabIndex < 0) map.tabIndex = -1;
+        map.focus({ preventScroll: true });
+      }
+      scene.hidden = true;
+    }
     this.shadowRoot.querySelector('.card-content')?.classList.toggle('is-station', showing);
-    if (this._stationScene) this._stationScene.root.hidden = !showing;
   }
 
   _scheduleStationRetry(delay) {
-    if (this._stationRetryTimer) return;
+    if (this._stationRetryTimer || this._isPageHidden()) return;
     this._stationRetryTimer = setTimeout(() => {
       this._stationRetryTimer = null;
-      this._refreshStation();
+      if (!this._isPageHidden()) this._refreshStation();
     }, delay);
+  }
+
+  _selectStationRange(radiusKm) {
+    const product = this._getStationProduct();
+    const id = product && getStationProductId(product.radarId, radiusKm);
+    if (!id || id === product.id) return;
+    this._stationRangeOverride = id;
+    this._stationRequest?.abort();
+    this._stationRefreshInFlight = null;
+    clearTimeout(this._stationRetryTimer);
+    this._stationRetryTimer = null;
+    ++this._radarLoadToken;
+    this._cancelPendingRadarFrames('load');
+    this._cancelPendingRadarFrames('station');
+    this._radarLayers.forEach(layer => layer.cancelPending?.());
+    this._disposeStationScene(this._pendingStationScene);
+    this._pendingStationScene = null;
+    // A regular poll may be replacing overlays on the visible scene.
+    const scene = this._stationScene;
+    if (scene?.pending) {
+      scene.pending.loaders.forEach(loader => loader.dispose());
+      scene.pending = null;
+    }
+    this._stationProblem = 'pending';
+    this._syncRadarStatus();
+    return this._refreshStation();
   }
 
   _refreshStation() {
@@ -3067,7 +3352,8 @@ class BomRadarCard extends HTMLElement {
     // Overlapping polls share one attempt. Every stage of an attempt has a
     // deadline, so a request that never settles cannot hold later polls back.
     if (!this._stationRefreshInFlight) {
-      const attempt = this._refreshStationOnce(product).catch((error) => {
+      this._stationRequest = new AbortController();
+      const attempt = this._refreshStationOnce(product, this._stationRequest.signal).catch((error) => {
         console.warn(`BOM Radar Card: ${product.id} station refresh failed`, error);
         return false;
       }).finally(() => {
@@ -3102,20 +3388,34 @@ class BomRadarCard extends HTMLElement {
   // set up (BOM's FTP feed, with up to two hours of frames), and otherwise
   // straight from BOM's classic radar pages (45 minutes). If the integration
   // cannot be asked, the direct route still shows the station.
-  async _loadStationManifest(product) {
-    const direct = () => withStationDeadline(
-      getDirectStationManifest(product), STATION_MANIFEST_TIMEOUT_MS, `${product.id} classic radar frames`,
-    );
+  async _loadStationManifest(product, signal) {
+    const direct = () => {
+      const timeout = new AbortController();
+      return withStationDeadline(
+        getDirectStationManifest(product, { signal: anySignal([signal, timeout.signal]) }),
+        STATION_MANIFEST_TIMEOUT_MS, `${product.id} classic radar frames`, () => timeout.abort(),
+      );
+    };
     if (!isStationIntegrationLoaded(this._hass)) return direct();
     try {
       // A reply after the deadline is ignored; the next poll asks again.
+      const timeout = new AbortController();
+      const request = this._hass.fetchWithAuth(getStationApiPath(product, 'manifest'), {
+        signal: anySignal([signal, timeout.signal]),
+      }).then(async response => {
+        if (response.ok) return response.json();
+        const error = new Error(`Station manifest request failed (${response.status})`);
+        error.status = response.status;
+        if (response.headers?.get('content-type')?.includes('application/json')) error.body = await response.json();
+        throw error;
+      });
       const manifest = parseStationManifest(await withStationDeadline(
-        this._hass.callApi('GET', `bom_radar_station/${product.id}/manifest`),
-        STATION_MANIFEST_TIMEOUT_MS, `${product.id} station manifest`,
+        request, STATION_MANIFEST_TIMEOUT_MS, `${product.id} station manifest`, () => timeout.abort(),
       ), product);
       this._stationDirectFallbackLogged = false;
       return { ...manifest, source: 'integration' };
     } catch (error) {
+      throwIfAborted(signal);
       const fallback = await direct().catch(() => null);
       if (!fallback || fallback.status !== 'ok') throw error;
       if (!this._stationDirectFallbackLogged) {
@@ -3135,13 +3435,13 @@ class BomRadarCard extends HTMLElement {
     }[this._stationProblem] ?? `BOM Radar Card: ${product.id} station imagery is unavailable; showing the national mosaic.`, error);
   }
 
-  async _refreshStationOnce(product) {
+  async _refreshStationOnce(product, signal) {
     const initToken = this._initToken;
-    const current = () => this._isCurrentInit(initToken) && Boolean(this._map);
+    const current = () => !signal.aborted && this._isCurrentInit(initToken) && Boolean(this._map);
     let manifest = null;
     let problem = null;
     try {
-      manifest = await this._loadStationManifest(product);
+      manifest = await this._loadStationManifest(product, signal);
       problem = isStationManifestFresh(manifest) ? null : manifest.status === 'loading' ? 'loading'
         : manifest.status === 'unavailable' ? 'unavailable' : 'stale';
     } catch (error) {
@@ -3157,15 +3457,23 @@ class BomRadarCard extends HTMLElement {
     this._stationProblemLogged = problem;
     this._stationFresh = problem === null;
     // The integration fetches a product the first time a card asks for it.
-    if (problem === 'loading') this._scheduleStationRetry(STATION_LOADING_RETRY_MS);
+    if (problem === 'loading') {
+      this._scheduleStationRetry(STATION_LOADING_RETRY_MS);
+      // A newly activated range may still be queued at the integration.
+      // Keep the previous picture through retries while it is still current.
+      if (this._committedSource === 'station' && this._stationScene.productId !== product.id &&
+          this._getRadarDataAgeMs() <= STATION_STALE_MS) return false;
+    }
 
     if (this._stationFresh) {
       const frames = manifest.frames.slice(-this._config.frame_count);
       const timestamps = frames.map((frame) => frame.time);
       // The committed frames are still current. A frame that failed to load
       // is requested again instead, and a recovery clears an earlier problem.
-      if (this._committedSource === 'station' && timestamps.join() === this._timestamps.join() &&
-        !this._getFrameStates().includes(FRAME_FAILED) && this._stationScene?.version === manifest.layersVersion) {
+      if (this._committedSource === 'station' && this._stationScene.productId === product.id &&
+        timestamps.join() === this._timestamps.join() && !this._getFrameStates().includes(FRAME_FAILED) &&
+        this._stationScene.source === manifest.source &&
+        this._stationScene.version === manifest.layersVersion) {
         this._stationProblem = null;
         this._radarUpdateFailed = false;
         this._syncRadarStatus();
@@ -3179,8 +3487,10 @@ class BomRadarCard extends HTMLElement {
         preferred = matched >= 0 ? matched : Math.min(resume.index, timestamps.length - 1);
       }
       const isCurrent = () => current() && this._stationFresh;
+      let scene;
       try {
-        await this._ensureStationScene(product, manifest.layersVersion, manifest.source);
+        scene = this._getStationScene(product, manifest.source);
+        await this._ensureStationScene(scene, product, manifest.layersVersion);
         if (!current()) return false;
         // Wait on the newest frame: station mode needs a fresh frame decoded.
         const result = await this._prepareFrameSet({
@@ -3190,9 +3500,13 @@ class BomRadarCard extends HTMLElement {
           timestamps,
           preferredFrame: timestamps.length - 1,
           isCurrent,
-          createLayer: (index, onFrameStateChange) => this._createStationFrameLayer(product, frames[index], onFrameStateChange),
+          createLayer: (index, onFrameStateChange) => this._createStationFrameLayer(scene, product, frames[index], onFrameStateChange),
         });
         if (result.status === 'cancelled') return false;
+        if (!current()) {
+          if (result.status === 'ready') this._removeRadarLayers(result.batch.layers);
+          return false;
+        }
         // Only a fresh decoded frame may (re)establish station mode.
         if (result.status === 'ready' && Date.now() - Date.parse(timestamps[result.index]) <= STATION_STALE_MS) {
           let display = getLayerFrameState(result.batch.layers[preferred]) === FRAME_READY ? preferred : result.index;
@@ -3202,10 +3516,26 @@ class BomRadarCard extends HTMLElement {
           if (this._playOnce) {
             const settled = await this._settleFrameSet(result.batch, preferred, isCurrent);
             if (settled === null) return false;
+            if (!current()) {
+              this._removeRadarLayers(result.batch.layers);
+              return false;
+            }
             display = settled;
           }
+          if (this._committedSource === 'station' && this._stationScene.productId !== product.id) {
+            const currentTime = this._timestamps[this._currentFrame];
+            const index = this._playing ? timestamps.indexOf(currentTime) : timestamps.length - 1;
+            if (index >= 0 && getLayerFrameState(result.batch.layers[index]) === FRAME_READY) display = index;
+          }
           this._stationProblem = null;
+          const previousScene = this._stationScene;
+          this._stationScene = scene;
+          this._pendingStationScene = null;
           this._commitRadarFrames(result.batch, display);
+          if (previousScene && previousScene !== scene) {
+            if (previousScene.root.contains(this.shadowRoot.activeElement)) scene.root.focus({ preventScroll: true });
+            this._disposeStationScene(previousScene);
+          }
           this._resumeFrame = null;
           return true;
         }
@@ -3213,6 +3543,11 @@ class BomRadarCard extends HTMLElement {
       } catch (error) {
         if (!current()) return false;
         console.warn(`BOM Radar Card: ${product.id} station imagery failed to load`, error);
+      } finally {
+        if (scene && scene === this._pendingStationScene) {
+          this._disposeStationScene(scene);
+          this._pendingStationScene = null;
+        }
       }
       this._stationProblem = 'unavailable';
       this._stationFresh = false;
@@ -3293,9 +3628,10 @@ class BomRadarCard extends HTMLElement {
     // A displayed frame that can no longer cover the view (for example after a
     // pan into tiles that failed) gives way to the nearest usable frame, so
     // the time label always describes imagery that is actually on screen.
-    if (states[this._currentFrame] === FRAME_FAILED) {
-      const fallback = findNearestReadyFrame(states, this._currentFrame);
-      if (fallback >= 0) this._showFrame(fallback);
+    if (this._scrubFraction !== null || states[this._currentFrame] === FRAME_FAILED) {
+      const index = this._scrubFraction !== null ? this._frameAtScrubPosition(states)
+        : findNearestReadyFrame(states, this._currentFrame);
+      if (index >= 0 && index !== this._currentFrame) this._showFrame(index);
     }
     this._updateTimeline();
     this._syncRadarStatus();
@@ -3314,6 +3650,31 @@ class BomRadarCard extends HTMLElement {
   _isDisplayingObservations() {
     const layerConfig = this._getDisplayedLayerConfig();
     return (layerConfig.timeMode || 'past') === 'past' && (layerConfig.fallbackStepMinutes || 5) < 1440;
+  }
+
+  _trackBasemap(layer) {
+    const map = this._map;
+    // Inspect the final tile range after Leaflet's own moveend handlers.
+    let queued = false;
+    const update = () => {
+      if (queued) return;
+      queued = true;
+      Promise.resolve().then(() => {
+        queued = false;
+        if (this._map !== map) return;
+        const visible = getVisibleTileKeys(layer) || [];
+        const outcomes = visible.map(key => layer._tiles[key]?.el.dataset.basemapState);
+        const unavailable = outcomes.includes('failed') && !outcomes.includes('ready');
+        if (unavailable === this._basemapUnavailable) return;
+        this._basemapUnavailable = unavailable;
+        this._syncRadarStatus();
+      });
+    };
+    layer.on('tileload tileerror', ({ type, tile }) => {
+      tile.dataset.basemapState = type === 'tileload' ? 'ready' : 'failed';
+      update();
+    });
+    map.on('moveend', update);
   }
 
   _getRadarStatus() {
@@ -3342,55 +3703,61 @@ class BomRadarCard extends HTMLElement {
     const content = this.shadowRoot.querySelector('.card-content');
     if (!content) return;
     const status = this._getRadarStatus();
-    let element = content.querySelector('.radar-status');
+    const backgroundFailed = this._basemapUnavailable && this._committedSource !== 'station';
     content.classList.toggle('has-stale-radar', status === 'stale');
-    if (status === 'ready' || status === 'loading') {
+    // The fallback status already names the station, so its map label would repeat it.
+    content.classList.toggle('has-fallback-radar', status === 'fallback');
+    const announcement = this.shadowRoot.getElementById('radar-announcement');
+    if (!announcement) return;
+    let element = announcement.querySelector('.radar-status');
+    let message = '';
+    let title = '';
+    if (status === 'unavailable') {
+      message = 'Weather map unavailable · retrying';
+      title = 'The card will try again at the next refresh.';
+    } else if (status === 'fallback') {
+      message = `Classic radar unavailable · showing National map\n${this._describeStationFallback()}`;
+    } else if (status === 'stale') {
+      const age = this._getRadarDataAgeMs();
+      const observed = this._isDisplayingObservations();
+      message = observed ? 'No new picture from BOM' : 'No new forecast from BOM';
+      if (age !== null) {
+        const elapsed = formatDataAge(age, this._hass?.locale);
+        message += observed ? ` · ${elapsed} old` : ` · loaded ${elapsed} ago`;
+      }
+      title = 'The last picture is still on screen. The card will try again at the next refresh.';
+    }
+    if (backgroundFailed) message += (message ? '\n' : '') + 'Background map unavailable';
+    if (!message) {
       element?.remove();
       return;
     }
     if (!element) {
       element = document.createElement('div');
       element.className = 'radar-status';
-      element.setAttribute('role', 'status');
-      content.appendChild(element);
+      announcement.appendChild(element);
     }
-    element.dataset.state = status;
-    if (status === 'unavailable') {
-      element.textContent = 'BOM imagery unavailable · retrying';
-      element.title = 'No usable BOM imagery has loaded for this view. The card retries with each refresh.';
-      return;
-    }
-    if (status === 'fallback') {
-      const [text, title] = this._describeStationFallback();
-      element.textContent = `${text} · national mosaic`;
-      element.title = `${title} Showing BOM's national radar mosaic.`;
-      return;
-    }
-    const age = this._getRadarDataAgeMs();
-    element.textContent = age === null ? 'Not updated'
-      : this._isDisplayingObservations() ? `Not updated · ${formatDataAge(age)} old` : `Not updated for ${formatDataAge(age)}`;
-    element.title = 'The latest refresh did not load. Showing the last complete imagery; the card retries with each refresh.';
+    setIfChanged(element.dataset, 'state', status === 'ready' || status === 'loading' ? 'basemap' : status);
+    setIfChanged(element, 'textContent', message);
+    setIfChanged(element, 'title', title);
   }
 
   _describeStationFallback() {
     const unsupported = this._config.station_product_unsupported;
-    if (unsupported) return [`${describeStationProductValue(unsupported)} not offered`, describeUnsupportedStationProduct(unsupported)];
-    const { label } = this._getStationProduct();
+    if (unsupported) return describeUnsupportedStationProduct(unsupported, this._hass?.locale);
+    const label = stationLabel(this._getStationProduct(), this._hass?.locale);
     switch (this._stationProblem) {
       case 'missing':
-        return ['Station integration not found',
-          `${label} station imagery needs the BOM Radar Station integration on this Home Assistant server.`];
+        return `Install the BOM Radar Station integration for ${label}.`;
       case 'outdated':
-        return ['Update station integration',
-          `The BOM Radar Station integration on this server does not offer ${label}. Update it to show this station.`];
+        return `Update the BOM Radar Station integration for ${label}.`;
       case 'unsupported':
-        return [`${label} not offered`, `The BOM Radar Station integration does not offer ${label}.`];
+        return `The BOM Radar Station integration does not offer ${label}.`;
       case 'loading':
-        return [`Loading ${label}`, `The BOM Radar Station integration is fetching ${label} for the first time.`];
       case 'pending':
-        return [`Waiting for ${label}`, `${label} classic radar is taking longer than usual to load. The card switches to it once a fresh frame loads.`];
+        return `Loading ${label}`;
       default:
-        return [`${label} unavailable`, `${label} classic radar is not current. The card returns to it once a fresh frame loads.`];
+        return `Waiting for a new picture · ${label}`;
     }
   }
 
@@ -3469,6 +3836,34 @@ class BomRadarCard extends HTMLElement {
     }
   }
 
+  _setupStationRangeSwitch() {
+    const product = this._getStationProduct();
+    const controls = this.shadowRoot.querySelector('.controls');
+    if (!product || !controls || !this._config.show_range_switch) return;
+    const ranges = getStationRanges(product.radarId);
+    if (ranges.length < 2) return;
+    const select = document.createElement('select');
+    select.className = 'station-range-switch';
+    for (const range of ranges) {
+      const option = document.createElement('option');
+      option.value = String(range);
+      option.textContent = `${formatNumber(range, this._hass?.locale)} km`;
+      select.appendChild(option);
+    }
+    select.value = String(product.radiusKm);
+    select.addEventListener('change', () => this._selectStationRange(Number(select.value)));
+    controls.appendChild(select);
+    this._syncStationRangeLabel();
+  }
+
+  _syncStationRangeLabel() {
+    const select = this.shadowRoot.querySelector('.station-range-switch');
+    if (!select) return;
+    const shown = this._committedSource === 'station' && getStationProduct(this._stationScene.productId);
+    select.setAttribute('aria-label', shown ? `Classic radar range · ${stationLabel(shown, this._hass?.locale)}`
+      : this._committedSource === 'mosaic' ? 'Classic radar range · showing National map' : 'Classic radar range');
+  }
+
   _setupControls() {
     this._controlsReady = true;
     const playBtn = this.shadowRoot.getElementById('play-btn');
@@ -3484,15 +3879,22 @@ class BomRadarCard extends HTMLElement {
         }
       });
     }
-    this._syncPlaybackButton();
+    this._setupStationRangeSwitch();
+    this._bindScrubber();
     this._buildTimeline();
   }
 
-  _syncPlaybackButton() {
+  _syncPlaybackButton(states = this._getFrameStates()) {
     const playBtn = this.shadowRoot.getElementById('play-btn');
     if (!playBtn) return;
-    playBtn.innerHTML = this._playing ? ICON_PAUSE : ICON_PLAY;
-    playBtn.setAttribute('aria-label', this._playing ? 'Pause animation' : 'Play animation');
+    const disabled = !states.includes(FRAME_READY);
+    setIfChanged(playBtn, 'disabled', disabled);
+    const playing = this._playing && !disabled;
+    const label = playing ? 'Pause animation' : 'Play animation';
+    if (playBtn.getAttribute('aria-label') !== label) {
+      playBtn.innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
+      playBtn.setAttribute('aria-label', label);
+    }
   }
 
   _getPlaybackFrame() {
@@ -3504,25 +3906,79 @@ class BomRadarCard extends HTMLElement {
     };
   }
 
+  _frameAtScrubPosition(states) {
+    const index = Math.min(states.length - 1, Math.floor(this._scrubFraction * states.length));
+    return findNearestReadyFrame(states, index);
+  }
+
+  _bindScrubber() {
+    const slider = this.shadowRoot.getElementById('timeline');
+    if (!slider) return;
+    const select = (index) => {
+      if (index < 0 || (index === this._currentFrame && !this._playing)) return;
+      this._stopAnimation();
+      this._playing = false;
+      this._playOnce = false;
+      this._showFrame(index);
+    };
+    const selectAt = (clientX) => {
+      const states = this._getFrameStates();
+      const { left, width } = slider.getBoundingClientRect();
+      if (!width || !states.length) return;
+      // Flex distributes space between segments, including their gaps.
+      const gap = states.length > 1 ? parseFloat(getComputedStyle(slider).columnGap) || 0 : 0;
+      this._scrubFraction = Math.max(0, Math.min(1, (clientX - left + gap / 2) / (width + gap)));
+      select(this._frameAtScrubPosition(states));
+    };
+    slider.addEventListener('pointerdown', (event) => {
+      if (!event.isPrimary || event.button !== 0 || slider.getAttribute('aria-disabled') === 'true') return;
+      slider.focus({ preventScroll: true });
+      if (this._config.show_scrubber) {
+        // Dragging follows the pointer until it is released.
+        slider.setPointerCapture(event.pointerId);
+        selectAt(event.clientX);
+        return;
+      }
+      // Without the drag handle a tap picks a frame and a swipe scrolls the page.
+      selectAt(event.clientX);
+      this._scrubFraction = null;
+    });
+    slider.addEventListener('lostpointercapture', () => { this._scrubFraction = null; });
+    slider.addEventListener('pointermove', (event) => {
+      if (event.isPrimary && slider.hasPointerCapture(event.pointerId)) selectAt(event.clientX);
+    });
+    slider.addEventListener('keydown', (event) => {
+      const states = this._getFrameStates();
+      const last = states.length - 1;
+      const current = this._currentFrame;
+      const page = Math.max(2, Math.round(states.length / 5));
+      const targets = {
+        ArrowLeft: current - 1, ArrowRight: current + 1, ArrowDown: current - 1, ArrowUp: current + 1,
+        Home: 0, End: last, PageUp: current + page, PageDown: current - page,
+      };
+      if (!Object.hasOwn(targets, event.key)) return;
+      event.preventDefault();
+      const index = Math.max(0, Math.min(last, targets[event.key]));
+      const forward = ['Home', 'ArrowRight', 'ArrowUp', 'PageUp'].includes(event.key);
+      for (let i = index; i >= 0 && i <= last; i += forward ? 1 : -1) {
+        if (states[i] === FRAME_READY) {
+          select(i);
+          return;
+        }
+      }
+      // Page through a partially loaded tail to the last usable frame.
+      if (event.key === 'PageUp' || event.key === 'PageDown') select(findNearestReadyFrame(states, index));
+    });
+  }
+
   _buildTimeline() {
     const timeline = this.shadowRoot.getElementById('timeline');
     if (!timeline) return;
-
     timeline.innerHTML = '';
     for (let i = 0; i < this._timestamps.length; i++) {
-      const dot = document.createElement('button');
-      dot.type = 'button';
-      // Buttons activate on click, Enter and Space alike. A frame that is still
-      // loading or failed is not selectable and leaves playback untouched.
-      dot.addEventListener('click', () => {
-        if (getLayerFrameState(this._radarLayers[i]) !== FRAME_READY) return;
-        this._stopAnimation();
-        this._showFrame(i);
-        this._playing = false;
-        this._playOnce = false;
-        this._syncPlaybackButton();
-      });
-      timeline.appendChild(dot);
+      const segment = document.createElement('span');
+      segment.setAttribute('aria-hidden', 'true');
+      timeline.appendChild(segment);
     }
     this._updateTimeline();
   }
@@ -3549,24 +4005,25 @@ class BomRadarCard extends HTMLElement {
     const layerConfig = this._getDisplayedLayerConfig();
     const preferences = getTimePreferences(this._hass);
     const states = this._getFrameStates();
-    // Rebuilt timelines may briefly hold a different count of dots; only
-    // dots backed by a committed frame are described.
+    this._syncPlaybackButton(states);
+    setAttributeIfChanged(timeline, 'aria-disabled', String(!states.includes(FRAME_READY)));
+    setAttributeIfChanged(timeline, 'aria-valuemax', String(Math.max(1, states.length)));
+    setAttributeIfChanged(timeline, 'aria-valuenow', String(this._currentFrame + 1));
+    const current = this._timestamps[this._currentFrame];
+    let description = 'No frames available';
+    if (current) {
+      const time = formatLayerTimestamp(layerConfig, current, preferences);
+      const minutes = Math.round((Date.parse(this._timestamps.at(-1)) - Date.parse(current)) / 60_000);
+      let detail = layerConfig.timeMode === 'forecast' ? `frame ${formatNumber(this._currentFrame + 1, this._hass?.locale)} of ${formatNumber(states.length, this._hass?.locale)}`
+        : minutes ? `${formatNumber(minutes, this._hass?.locale)} minute${minutes === 1 ? '' : 's'} before latest` : 'latest';
+      if (states[this._currentFrame] !== FRAME_READY) detail = 'unavailable';
+      description = [time, detail].filter(Boolean).join(' · ');
+    }
+    setAttributeIfChanged(timeline, 'aria-valuetext', description);
     Array.from(timeline.children).forEach((dot, i) => {
-      if (!this._timestamps[i]) return;
-      const unavailable = states[i] === FRAME_FAILED;
-      const pending = states[i] === FRAME_PENDING;
-      const time = formatLayerTimestamp(layerConfig, this._timestamps[i], preferences);
-      // This runs on every animation frame. Writing only what changed keeps a
-      // playing card from restyling its whole timeline several times a second.
       setIfChanged(dot, 'className', 'frame-dot' +
         (i === this._currentFrame ? ' active' : i < this._currentFrame ? ' past' : '') +
-        (unavailable ? ' unavailable' : pending ? ' pending' : ''));
-      setAttributeIfChanged(dot, 'aria-pressed', String(i === this._currentFrame));
-      // aria-disabled rather than `disabled` keeps a focused dot focused while
-      // its frame loads, so keyboard users do not lose their place.
-      setAttributeIfChanged(dot, 'aria-disabled', String(unavailable || pending));
-      setAttributeIfChanged(dot, 'aria-label',
-        unavailable ? `${time} unavailable` : pending ? `${time} loading` : `Show ${time}`);
+        (states[i] === FRAME_FAILED ? ' unavailable' : states[i] === FRAME_PENDING ? ' pending' : ''));
     });
   }
 
@@ -3583,7 +4040,7 @@ class BomRadarCard extends HTMLElement {
 
   _startAnimation() {
     if (!this._playing || !this._timestamps.length || !this._radarLayers.length) return;
-    if (this._isPageHidden()) {
+    if (this._isPageHidden() || !this._inViewport) {
       this._stopAnimation();
       return;
     }
@@ -3647,11 +4104,10 @@ class BomRadarCard extends HTMLElement {
       clearInterval(this._updateTimer);
       this._updateTimer = null;
     }
-    if (this._pageVisibilityHandler) {
-      this.ownerDocument?.removeEventListener?.('visibilitychange', this._pageVisibilityHandler);
-      this._pageVisibilityHandler = null;
-    }
+    this._scrubFraction = null;
     this._lastRefreshAt = null;
+    this._inViewport = true;
+    this._basemapUnavailable = false;
     if (this._stationTimer) {
       clearInterval(this._stationTimer);
       this._stationTimer = null;
@@ -3660,9 +4116,14 @@ class BomRadarCard extends HTMLElement {
       clearTimeout(this._stationRetryTimer);
       this._stationRetryTimer = null;
     }
+    this._stationRequest?.abort();
+    this._stationRequest = null;
     // Release station images (object URLs) along with their elements.
     this._radarLayers.forEach((layer) => layer?.dispose?.());
-    this._disposeStationScene();
+    this._disposeStationScene(this._stationScene);
+    this._disposeStationScene(this._pendingStationScene);
+    this._stationScene = null;
+    this._pendingStationScene = null;
     this._stationFresh = false;
     this._stationProblem = null;
     this._stationRefreshInFlight = null;
@@ -3692,6 +4153,8 @@ class BomRadarCard extends HTMLElement {
       this._lightning.destroy();
       this._lightning = null;
     }
+    this._entityMarkers?.destroy();
+    this._entityMarkers = null;
     if (this._map) {
       this._map.remove();
       this._map = null;
@@ -3713,6 +4176,7 @@ class BomRadarCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this.ownerDocument?.removeEventListener?.('visibilitychange', this._pageVisibilityHandler);
     this._stopThemeObserver?.();
     this._stopThemeObserver = null;
     this._initToken += 1;
@@ -3728,7 +4192,8 @@ class BomRadarCardEditor extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: 'open' });
-    this._openSections = new Set(['map']);
+    this._openSections = new Set();
+    this._viewSettings = new Map();
     loadUiFont();
   }
 
@@ -3745,6 +4210,7 @@ class BomRadarCardEditor extends HTMLElement {
   }
 
   set hass(hass) {
+    for (const picker of this.shadowRoot.querySelectorAll('ha-entities-picker, ha-entity-picker')) picker.hass = hass;
     const wasLoaded = this._blitzLoaded;
     const hadStationIntegration = this._stationIntegrationLoaded;
     this._hass = hass;
@@ -3781,11 +4247,12 @@ class BomRadarCardEditor extends HTMLElement {
     const groupedLayers = getGroupedLayerEntries(enabledLayerKeys);
     const bomReferenceLayerKeys = getBomReferenceLayerKeys(cfg);
     const activeEditorLayer = enabledLayerKeys.includes(cfg.layer) ? cfg.layer : enabledLayerKeys[0] || 'reflectivity';
-    const layerOptionLabel = layer => `${layer.name}${layer.unit && !['icon', 'level'].includes(layer.unit) ? ` (${layer.unit === 'deg' ? '°' : layer.unit})` : ''}`;
+    const layerOptionLabel = layer => `${formatLabelNumbers(layer.name, this._hass?.locale)}${layer.unit && !['icon', 'level'].includes(layer.unit) ? ` (${layer.unit === 'deg' ? '°' : layer.unit})` : ''}`;
     const rainfallForecastSelected = activeEditorLayer.startsWith('forecast_rain_');
     const radarCoverageAvailable = supportsRadarCoverageLayer(activeEditorLayer);
     const blitzLoaded = isBlitzortungLoaded(this._hass);
     // A station card plays BOM's longer station history.
+    const stationMode = this._isStationMode(cfg);
     const stationFrames = Boolean(getStationProduct(cfg.station_product));
     const stationIntegration = isStationIntegrationLoaded(this._hass);
     const frameCount = clampInteger(cfg.frame_count, MAX_MOSAIC_FRAMES, 1, MAX_MOSAIC_FRAMES);
@@ -3794,101 +4261,7 @@ class BomRadarCardEditor extends HTMLElement {
       : clampInteger(cfg.frame_count, DEFAULT_STATION_FRAMES, 1, MAX_STATION_FRAMES);
     const additionalBomReferenceLayers = Object.entries(BOM_REFERENCE_OVERLAY_STYLES)
       .filter(([key]) => !['state_borders', 'towns_and_cities'].includes(key));
-    this.shadowRoot.innerHTML = `
-      <style>
-        ${UI_THEME_CSS}
-        :host {
-          --editor-text:var(--bom-text);
-          --editor-muted:var(--bom-muted);
-          --editor-border:var(--bom-border);
-          --editor-field:var(--input-fill-color,var(--bom-hover));
-          --editor-switch-off:#78838f;
-          --editor-switch-on-thumb:#fff;
-          --editor-accent:var(--primary-color,#1976d2);
-          --editor-link:var(--primary-color,#1565c0);
-          display:block; min-width:0; color:var(--editor-text);
-          font-family:var(--bom-font-family);
-          font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased;
-          container-type:inline-size;
-        }
-        :host([data-theme="dark"]) {
-          --editor-accent:var(--primary-color,#64b5f6);
-          --editor-link:var(--primary-color,#90caf9);
-          --editor-switch-on-thumb:var(--bom-surface);
-        }
-        *,*::before,*::after { box-sizing:border-box; }
-        .editor { padding:8px 0; }
-        .section { min-width:0; padding:18px 4px; border-bottom:1px solid var(--editor-border); }
-        .section:first-child { padding-top:0; }
-        .section:last-child { border-bottom:0; }
-        .section-title { margin:0 0 12px; font-size:16px; font-weight:600; line-height:1.4; letter-spacing:-.02em; }
-        details.section { padding:0 4px; }
-        summary { display:flex; align-items:center; gap:16px; min-height:64px; padding:14px 0; cursor:pointer; list-style:none; }
-        summary::-webkit-details-marker { display:none; }
-        summary::after { content:''; width:7px; height:7px; flex:none; margin:0 4px 0 auto; border-right:1.5px solid var(--editor-muted); border-bottom:1.5px solid var(--editor-muted); transform:rotate(45deg); }
-        details[open]>summary::after { transform:rotate(225deg); }
-        summary .section-title { display:block; margin:0; font-size:15px; }
-        .section-description { display:block; margin-top:3px; color:var(--editor-muted); font-size:12px; font-weight:400; line-height:1.4; }
-        .section-content { padding:2px 0 20px; }
-        .map-details { margin:0 0 16px; }
-        .map-details>summary { min-height:44px; padding:8px 0; font-size:13px; font-weight:500; }
-        .row { margin-bottom:16px; min-width:0; }
-        .row:last-child { margin-bottom:0; }
-        .row[hidden] { display:none; }
-        .row-inline { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
-        label,.field-label { display:block; margin:0 0 6px; color:var(--editor-text); font-size:13px; font-weight:500; }
-        select,input[type="number"],input[type="password"],input[type="text"] { width:100%; min-width:0; min-height:44px; padding:10px 12px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); color:var(--editor-text); font:inherit; font-size:14px; }
-        select { padding-right:28px; text-overflow:ellipsis; }
-        input[type="number"] { font-variant-numeric:tabular-nums; }
-        input::placeholder { color:var(--editor-muted); opacity:1; }
-        input:disabled { opacity:.6; }
-        input[type="color"] { width:100%; height:44px; padding:5px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); cursor:pointer; }
-        select:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid var(--editor-accent); outline-offset:3px; }
-        .radar-view { min-width:0; margin:0 0 16px; padding:0; border:0; }
-        .radar-view legend { padding:0; }
-        .segmented { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:3px; border:1px solid var(--editor-border); border-radius:10px; background:var(--editor-field); }
-        .segment { position:relative; display:flex; align-items:center; justify-content:center; min-height:40px; margin:0; padding:6px 10px; border-radius:7px; color:var(--editor-muted); font-size:14px; font-weight:500; text-align:center; cursor:pointer; }
-        .segment input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
-        .segment:has(input:checked) { background:var(--bom-surface); color:var(--editor-text); box-shadow:0 1px 3px #0003; }
-        .segment:has(input:focus-visible) { outline:2px solid var(--editor-accent); outline-offset:2px; }
-        .station-row { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
-        .station-row.has-range { grid-template-columns:minmax(0,1fr) 8.5rem; }
-        .station-row .row { margin-bottom:0; }
-        .combobox { position:relative; }
-        .combobox input { padding-right:32px; text-overflow:ellipsis; }
-        .combobox::after { content:''; position:absolute; right:14px; top:50%; width:6px; height:6px; margin-top:-5px; border-right:1.5px solid var(--editor-muted); border-bottom:1.5px solid var(--editor-muted); transform:rotate(45deg); pointer-events:none; }
-        .station-options { position:absolute; z-index:5; left:0; right:0; top:calc(100% + 4px); max-height:min(320px,55vh); overflow:auto; overscroll-behavior:contain; padding:4px; border:1px solid var(--editor-border); border-radius:8px; background:var(--bom-surface); box-shadow:0 8px 24px #0003; }
-        .station-options[hidden] { display:none; }
-        .station-option { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:40px; padding:8px 10px; border-radius:6px; cursor:pointer; }
-        .station-option.is-active { background:var(--bom-hover); }
-        .station-option[aria-selected="true"] .option-name { font-weight:600; }
-        .option-name { min-width:0; overflow-wrap:anywhere; }
-        .option-meta { flex:none; color:var(--editor-muted); font-size:12px; white-space:nowrap; }
-        .station-empty { padding:10px; color:var(--editor-muted); font-size:13px; }
-        .toggle-row { position:relative; display:flex; align-items:center; justify-content:space-between; min-height:44px; gap:20px; margin:0; padding:8px 0; cursor:pointer; font-weight:400; }
-        .toggle-label { min-width:0; color:var(--editor-text); font-size:14px; line-height:1.45; }
-        .toggle { position:relative; display:block; width:40px; height:24px; flex:none; }
-        .toggle input { position:absolute; z-index:1; inset:-10px -2px; width:44px; height:44px; margin:0; opacity:0; cursor:pointer; }
-        .toggle-slider { position:absolute; inset:0; background:var(--editor-switch-off); border-radius:12px; }
-        .toggle-slider::before { position:absolute; content:''; height:18px; width:18px; left:3px; top:3px; background:#fff; border-radius:50%; box-shadow:0 1px 2px #0003; }
-        .toggle input:focus-visible+.toggle-slider { outline:2px solid var(--editor-accent); outline-offset:3px; }
-        .toggle input:checked+.toggle-slider { background:var(--editor-accent); }
-        .toggle input:checked+.toggle-slider::before { transform:translateX(16px); background:var(--editor-switch-on-thumb); }
-        .help-text { margin:6px 0 12px; color:var(--editor-muted); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
-        .help-text:last-child { margin-bottom:0; }
-        .editor-warning { padding:8px 10px; border-left:3px solid var(--warning-color, #e59b0c); border-radius:4px; background:color-mix(in srgb, var(--warning-color, #e59b0c) 10%, transparent); color:var(--editor-text); }
-        .help-text a { color:var(--editor-link); text-underline-offset:2px; }
-        .layer-list { max-height:360px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; padding:2px 8px 2px 4px; border:1px solid var(--editor-border); border-radius:8px; }
-        .layer-group-title { margin:16px 0 4px; padding:0 0 5px; border-bottom:1px solid var(--editor-border); color:var(--editor-muted); font-size:12px; font-weight:600; line-height:1.5; }
-        .layer-group-title:first-child { margin-top:8px; }
-        @container (max-width:340px) {
-          .row-inline { grid-template-columns:1fr; gap:0; }
-          select,input[type="number"],input[type="password"],input[type="text"] { font-size:16px; }
-        }
-      </style>
-      <div class="editor">
-        <div class="section">
-          <h2 class="section-title">Weather layer</h2>
+    const defaultLayer = `
           <div class="row">
             <label for="layer">Default layer</label>
             <select id="layer" ${rainfallForecastSelected ? 'aria-describedby="forecast-rain-help"' : ''}>
@@ -3899,24 +4272,32 @@ class BomRadarCardEditor extends HTMLElement {
                 return `<optgroup label="${groupName}">${options}</optgroup>`;
               }).join('')}
             </select>
-            ${rainfallForecastSelected ? '<div class="help-text" id="forecast-rain-help">Layers marked 50%, 25% or 10% show the rainfall with that chance of being exceeded.</div>' : ''}
-          </div>
-          <div class="row-inline">
-            <div class="row">
-              <label for="radar_opacity">Weather opacity (%)</label>
-              <input type="number" id="radar_opacity" min="10" max="100" step="5" value="${escapeHtml(Number(((cfg.radar_opacity || 0.7) * 100).toFixed(6)))}">
-            </div>
-            <div class="row">
-              <label for="chrome_opacity">Controls opacity (%)</label>
-              <input type="number" id="chrome_opacity" min="20" max="100" step="5" aria-describedby="controls-opacity-help" value="${escapeHtml(Number(((cfg.chrome_opacity ?? 1) * 100).toFixed(6)))}">
-            </div>
-          </div>
-          <div class="help-text" id="controls-opacity-help">Open panels stay solid for readability.</div>
-        </div>
+            ${rainfallForecastSelected ? '<div class="help-text" id="forecast-rain-help">The percentage is the chance of more rain than the amount shown.</div>' : ''}
+          </div>`;
+    const forecastFrames = `
+          <div class="row">
+            <label for="forecast_step_hours">Forecast frames</label>
+            <select id="forecast_step_hours" aria-describedby="forecast-step-help">
+              ${FORECAST_STEP_OPTIONS.map(([value, label]) =>
+                `<option value="${value}" ${normalizeForecastStepHours(cfg.forecast_step_hours) === value ? 'selected' : ''}>${formatLabelNumbers(label, this._hass?.locale)}</option>`
+              ).join('')}
+            </select>
+            <div class="help-text" id="forecast-step-help">${describeForecastSpan(
+              getBomLayerConfig(activeEditorLayer), frameCount, normalizeForecastStepHours(cfg.forecast_step_hours), this._hass?.locale,
+            )}</div>
+          </div>`;
+    const markerIds = normalizeMarkerEntities(cfg.entities).map(item => item.entity);
+    const multiPicker = customElements.get('ha-entities-picker');
+    const singlePicker = customElements.get('ha-entity-picker');
+    const markerList = multiPicker
+      ? '<ha-entities-picker id="marker-entities"></ha-entities-picker>'
+      : singlePicker
+        ? [...markerIds, ''].map((_, i) => `<ha-entity-picker id="marker-entity-${i}"></ha-entity-picker>`).join('')
+        : `<input type="text" id="marker-entities" aria-label="Map entities" aria-describedby="marker-entities-help" placeholder="person.alex, device_tracker.car" value="${escapeHtml(markerIds.join(', '))}">`;
+    const nationalSettings = `
         <details class="section" data-section="map" ${this._openSections.has('map') ? 'open' : ''}>
-          <summary><span><span class="section-title">Map</span><span class="section-description">Radar view, background, size and starting view</span></span></summary>
+          <summary><span><span class="section-title">Map</span><span class="section-description">Background, markers and zoom</span></span></summary>
           <div class="section-content">
-          ${this._renderRadarSource(cfg)}
           <div class="row-inline">
             <div class="row">
               <label for="basemap_provider">Map provider</label>
@@ -3938,7 +4319,12 @@ class BomRadarCardEditor extends HTMLElement {
           <div class="row" ${basemapProvider === 'bom' ? 'hidden' : ''}>
             <label for="basemap_api_key">${BASEMAP_PROVIDER_NAMES[basemapProvider]} API key</label>
             <input type="password" id="basemap_api_key" value="${escapeHtml(basemapApiKey || '')}" autocomplete="off" aria-describedby="provider-key-help" ${basemapProvider === 'bom' ? 'disabled' : ''}>
-            <div class="help-text" id="provider-key-help">Changing providers clears the saved key. <a href="https://github.com/AshtonAU/bom-radar-card#getting-basemap-provider-keys" target="_blank" rel="noreferrer">How to get a key</a>.</div>
+            <div class="help-text" id="provider-key-help">Changing providers clears the saved key. <a href="https://github.com/AshtonAU/bom-radar-card#getting-basemap-provider-keys" target="_blank" rel="noreferrer">How to get a key</a></div>
+          </div>
+          <div class="row" role="group" aria-labelledby="map-entities-label">
+            <span class="field-label" id="map-entities-label">Map entities</span>
+            <div class="entity-fields">${markerList}</div>
+            <div class="help-text" id="marker-entities-help">Show entities that have a latitude and longitude.${!multiPicker && !singlePicker ? ' Separate entity IDs with commas.' : ''}</div>
           </div>
           <details class="map-details" data-section="references" ${this._openSections.has('references') ? 'open' : ''}>
             <summary id="reference-overlays-title">Boundaries and landmarks</summary>
@@ -3950,114 +4336,37 @@ class BomRadarCardEditor extends HTMLElement {
               ).join('')}
             </div>
           </details>
-          <div class="row-inline">
-            <div class="row">
-              <label for="zoom_level">Starting zoom (3–${cfg.allow_overzoom === true ? MAX_OVERZOOM_DISPLAY_ZOOM : MAX_DISPLAY_ZOOM})</label>
-              <input type="number" id="zoom_level" min="3" max="${cfg.allow_overzoom === true ? MAX_OVERZOOM_DISPLAY_ZOOM : MAX_DISPLAY_ZOOM}" value="${escapeHtml(cfg.zoom_level || 7)}">
-            </div>
-            <div class="row">
-              <label for="map_height">Card height (px)</label>
-              ${stationFrames
-                ? `<input type="number" id="map_height" min="150" max="800" placeholder="Fits the radar" aria-describedby="map-height-help" value="${escapeHtml(Number.isFinite(Number(cfg.map_height)) && !isBlankConfigValue(cfg.map_height) ? cfg.map_height : '')}">`
-                : `<input type="number" id="map_height" min="150" max="800" value="${escapeHtml(cfg.map_height || 300)}">`}
-            </div>
+          <div class="row">
+            <label for="zoom_level">Starting zoom (3–${cfg.allow_overzoom === true ? MAX_OVERZOOM_DISPLAY_ZOOM : MAX_DISPLAY_ZOOM})</label>
+            <input type="number" id="zoom_level" min="3" max="${cfg.allow_overzoom === true ? MAX_OVERZOOM_DISPLAY_ZOOM : MAX_DISPLAY_ZOOM}" value="${escapeHtml(cfg.zoom_level || 7)}">
           </div>
-          ${stationFrames ? '<div class="help-text" id="map-height-help">Leave blank to fit the radar picture to the card&apos;s width.</div>' : ''}
-          ${this._toggle('allow_overzoom', 'Closer zoom · experimental', cfg.allow_overzoom === true, 'overzoom-help')}
+          ${this._toggle('allow_overzoom', 'Allow closer zoom (experimental)', cfg.allow_overzoom === true, 'overzoom-help')}
           <div class="help-text" id="overzoom-help">Allow zoom levels up to 10. This enlarges the map without adding weather detail.</div>
           ${this._toggle('lock_map', 'Lock map position', cfg.lock_map === true, 'lock-map-help')}
           <div class="help-text" id="lock-map-help">Swipes scroll the dashboard instead of the map. Zoom buttons still work.</div>
-          </div>
-        </details>
-
-        <details class="section" data-section="playback" ${this._openSections.has('playback') ? 'open' : ''}>
-          <summary><span><span class="section-title">Playback</span><span class="section-description">Startup, animation speed and frame count</span></span></summary>
-          <div class="section-content">
           <div class="row">
-            <label for="startup_playback">When the card opens</label>
-            <select id="startup_playback" aria-describedby="startup-playback-help">
-              ${STARTUP_PLAYBACK_OPTIONS.map(([value, label]) =>
-                `<option value="${value}" ${normalizeStartupPlayback(cfg.startup_playback) === value ? 'selected' : ''}>${label}</option>`
-              ).join('')}
-            </select>
-            <div class="help-text" id="startup-playback-help">Data keeps refreshing while paused. Pressing Play starts the loop.</div>
+            <label for="radar_opacity">Weather opacity (%)</label>
+            <input type="number" id="radar_opacity" min="10" max="100" step="5" value="${escapeHtml(Number(((cfg.radar_opacity || 0.7) * 100).toFixed(6)))}">
           </div>
-          <div class="row">
-            <label for="frame_count">Frames per loop</label>
-            ${stationFrames ? `<input type="number" id="frame_count" min="1" max="${MAX_STATION_FRAMES}" aria-describedby="frame-count-help" placeholder="${DEFAULT_STATION_FRAMES}" value="${escapeHtml(stationFrameCount)}">
-            <div class="help-text" id="frame-count-help">${stationIntegration
-              ? `Blank plays ${DEFAULT_STATION_FRAMES} frames, about 90 minutes. The most is ${MAX_STATION_FRAMES}, about two hours.`
-              : `Starts at ${DIRECT_STATION_MAX_FRAMES} frames and grows while the dashboard stays open. Blank grows to ${DEFAULT_STATION_FRAMES}, about 90 minutes; the most is ${MAX_STATION_FRAMES}.`}</div>`
-              : `<input type="number" id="frame_count" min="1" max="${MAX_MOSAIC_FRAMES}" value="${escapeHtml(frameCount)}">`}
-          </div>
-          <div class="row">
-            <label for="forecast_step_hours">Forecast frames</label>
-            <select id="forecast_step_hours" aria-describedby="forecast-step-help">
-              ${FORECAST_STEP_OPTIONS.map(([value, label]) =>
-                `<option value="${value}" ${normalizeForecastStepHours(cfg.forecast_step_hours) === value ? 'selected' : ''}>${label}</option>`
-              ).join('')}
-            </select>
-            <div class="help-text" id="forecast-step-help">${describeForecastSpan(
-              getBomLayerConfig(activeEditorLayer), frameCount, normalizeForecastStepHours(cfg.forecast_step_hours),
-            )}</div>
-          </div>
-          <div class="row-inline">
-            <div class="row">
-              <label for="frame_delay">Time per frame (ms)</label>
-              <input type="number" id="frame_delay" min="100" max="2000" step="50" value="${escapeHtml(cfg.frame_delay || 500)}">
-            </div>
-            <div class="row">
-              <label for="restart_delay">Pause between loops (ms)</label>
-              <input type="number" id="restart_delay" min="500" max="5000" step="100" value="${escapeHtml(cfg.restart_delay || 1500)}">
-            </div>
-          </div>
-          </div>
-        </details>
-
-        <details class="section" data-section="display" ${this._openSections.has('display') ? 'open' : ''}>
-          <summary><span><span class="section-title">Controls and appearance</span><span class="section-description">Buttons, colour strips and card styling</span></span></summary>
-          <div class="section-content">
-          <div class="row">
-            <label for="ui_theme">Controls theme</label>
-            <select id="ui_theme" aria-describedby="ui-theme-help">
-              ${[['auto', 'Follow dashboard'], ['light', 'Light'], ['dark', 'Dark']].map(([value, label]) =>
-                `<option value="${value}" ${normalizeUiTheme(cfg.ui_theme) === value ? 'selected' : ''}>${label}</option>`
-              ).join('')}
-            </select>
-            <div class="help-text" id="ui-theme-help">Light and Dark use neutral colours for the controls. Map style is set under Map.</div>
-          </div>
-          ${this._toggle('show_marker', 'Home marker', cfg.show_marker !== false)}
-          ${this._toggle('show_zoom', 'Zoom controls', cfg.show_zoom !== false)}
-          ${this._toggle('show_recenter', 'Re-centre button', cfg.show_recenter !== false)}
-          ${this._toggle('show_layer_switcher', 'Layer picker', cfg.show_layer_switcher !== false)}
-          ${this._toggle('auto_hide_controls', 'Auto-hide controls', cfg.auto_hide_controls === true, 'auto-hide-controls-help')}
-          <div class="help-text" id="auto-hide-controls-help">After 10 idle seconds only the map and colour strip stay. Tap or move the pointer to bring the controls back.</div>
-          ${this._toggle('show_playback', 'Playback controls', cfg.show_playback !== false)}
-          ${this._toggle('show_legend', 'Radar colour strip', cfg.show_legend !== false)}
-          ${this._toggle('show_weather_legend', 'Other weather colour strips', cfg.show_weather_legend === true, 'weather-strips-help')}
-          ${this._toggle('show_legend_button', 'Colour key button', cfg.show_legend_button !== false)}
+          ${this._toggle('show_zoom', 'Show zoom controls', cfg.show_zoom !== false)}
+          ${this._toggle('show_recenter', 'Show centre button', cfg.show_recenter !== false)}
+          ${this._toggle('show_layer_switcher', 'Show layer picker', cfg.show_layer_switcher !== false)}
+          ${this._toggle('show_legend', 'Show radar colour strip', cfg.show_legend !== false)}
+          ${this._toggle('show_weather_legend', 'Show other weather colour strips', cfg.show_weather_legend === true, 'weather-strips-help')}
           <div class="help-text" id="weather-strips-help">Tap the strip or the colour key button for values and units.</div>
+          ${this._toggle('show_legend_button', 'Show colour key button', cfg.show_legend_button !== false)}
           ${radarCoverageAvailable
             ? this._toggle('show_radar_coverage', 'Shade areas outside radar coverage', cfg.show_radar_coverage === true)
             : ''}
-          ${this._toggle('square_style', 'Square corners', cfg.square_style === true)}
-          ${this._toggle('show_layer_label', 'Weather layer title', cfg.show_layer_label === true)}
-          ${this._toggle('show_attribution', 'Map credits', cfg.show_attribution !== false, 'attribution-help')}
+          ${this._toggle('show_attribution', 'Show map credits', cfg.show_attribution !== false, 'attribution-help')}
           <div class="help-text" id="attribution-help">Map providers ask for credit. CARTO requires it.</div>
-          ${this._toggle('use_custom_accent_color', 'Custom accent colour', Boolean(cfg.accent_color))}
-          ${cfg.accent_color ? `
-            <div class="row">
-              <label for="accent_color">Controls accent</label>
-              <input type="color" id="accent_color" value="${escapeHtml(cfg.accent_color || DEFAULT_UI_ACCENT_COLOR)}">
-            </div>
-          ` : ''}
           </div>
         </details>
 
         <details class="section" data-section="layers" ${this._openSections.has('layers') ? 'open' : ''}>
-          <summary><span><span class="section-title">Available layers</span><span class="section-description">${enabledLayerKeys.length} of ${DEFAULT_ENABLED_LAYERS.length} layers in the picker</span></span></summary>
+          <summary><span><span class="section-title">Available layers</span><span class="section-description">${formatNumber(enabledLayerKeys.length, this._hass?.locale)} of ${formatNumber(DEFAULT_ENABLED_LAYERS.length, this._hass?.locale)} layers in the picker</span></span></summary>
           <div class="section-content">
-          <p class="help-text" id="enabled-layers-help">At least one layer stays on.</p>
+          <p class="help-text" id="enabled-layers-help">Keep at least one layer selected.</p>
           <div class="layer-list" role="group" aria-label="Available weather layers" aria-describedby="enabled-layers-help">
             ${BOM_LAYER_GROUPS.map((groupName) => {
               const entries = Object.entries(BOM_LAYERS).filter(([, layer]) => layer.category === groupName);
@@ -4076,15 +4385,15 @@ class BomRadarCardEditor extends HTMLElement {
         <details class="section" data-section="lightning" ${this._openSections.has('lightning') ? 'open' : ''}>
           <summary><span><span class="section-title">Lightning</span><span class="section-description">${blitzLoaded ? 'Strike visibility and fading' : 'Requires the Blitzortung integration'}</span></span></summary>
           <div class="section-content">
-          ${this._toggle('show_lightning', 'Lightning strikes', cfg.show_lightning !== false)}
+          ${this._toggle('show_lightning', 'Show lightning strikes', cfg.show_lightning !== false)}
           ${blitzLoaded ? (cfg.show_lightning !== false ? `
             <div class="row">
-              <label for="lightning_fade_minutes">Show strikes from the last (minutes)</label>
+              <label for="lightning_fade_minutes">Keep strikes for (min)</label>
               <input type="number" id="lightning_fade_minutes" min="1" max="120" value="${escapeHtml(cfg.lightning_fade_minutes ?? 30)}">
             </div>
-            ${this._toggle('lightning_pulse', 'Pulse on new strike', cfg.lightning_pulse !== false)}
+            ${this._toggle('lightning_pulse', 'Pulse new strikes', cfg.lightning_pulse !== false)}
           ` : '') : `
-            <div class="help-text">Add the <a href="https://github.com/mrk-its/homeassistant-blitzortung" target="_blank" rel="noreferrer">Blitzortung integration</a> to show nearby lightning strikes.</div>
+            <div class="help-text">To show nearby strikes, set up Blitzortung. <a href="https://github.com/mrk-its/homeassistant-blitzortung" target="_blank" rel="noreferrer">Set up the integration</a></div>
           `}
           </div>
         </details>
@@ -4092,6 +4401,7 @@ class BomRadarCardEditor extends HTMLElement {
         <details class="section" data-section="location" ${this._openSections.has('location') ? 'open' : ''}>
           <summary><span><span class="section-title">Home marker</span><span class="section-description">Location and marker colour</span></span></summary>
           <div class="section-content">
+          ${this._toggle('show_marker', 'Show home marker', cfg.show_marker !== false)}
           <div class="row-inline">
             <div class="row">
               <label for="marker_latitude">Marker latitude</label>
@@ -4110,7 +4420,214 @@ class BomRadarCardEditor extends HTMLElement {
             </div>
           ` : ''}
           </div>
+        </details>`;
+    this.shadowRoot.innerHTML = `
+      <style>
+        ${UI_THEME_CSS}
+        :host {
+          --editor-text:var(--bom-text);
+          --editor-muted:color-mix(in srgb,var(--bom-muted) 85%,var(--bom-text));
+          --editor-border:var(--bom-border);
+          --editor-field:var(--input-fill-color,var(--bom-hover));
+          --editor-switch-off:#78838f;
+          --editor-switch-on-thumb:#fff;
+          --editor-accent:var(--primary-color,#1976d2);
+          --editor-focus:color-mix(in srgb,var(--editor-accent) 60%,var(--editor-text));
+          --editor-link:color-mix(in srgb,var(--primary-color,#1565c0) 58%,var(--editor-text));
+          display:block; min-width:0; color:var(--editor-text);
+          font-family:var(--bom-font-family);
+          font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased;
+          container-type:inline-size;
+        }
+        :host([data-theme="dark"]) {
+          --editor-accent:var(--primary-color,#64b5f6);
+          --editor-link:color-mix(in srgb,var(--primary-color,#90caf9) 65%,var(--editor-text));
+          --editor-switch-on-thumb:var(--bom-surface);
+        }
+        *,*::before,*::after { box-sizing:border-box; }
+        .editor { padding:8px 0; }
+        .section { min-width:0; padding:18px 4px; border-bottom:1px solid var(--editor-border); }
+        .section:first-child { padding-top:0; }
+        .section:last-child { border-bottom:0; }
+        .section-title { margin:0 0 12px; font-size:16px; font-weight:600; line-height:1.4; letter-spacing:-.02em; }
+        details.section { padding:0 4px; }
+        summary { display:flex; align-items:center; gap:16px; min-height:64px; padding:14px 0; cursor:pointer; list-style:none; }
+        summary::-webkit-details-marker { display:none; }
+        summary::after { content:''; width:7px; height:7px; flex:none; margin:0 4px 0 auto; border-right:1.5px solid var(--editor-muted); border-bottom:1.5px solid var(--editor-muted); transform:rotate(45deg); }
+        details[open]>summary::after { transform:rotate(225deg); }
+        summary .section-title { display:block; margin:0; font-size:15px; }
+        .section-description { display:block; margin-top:3px; color:var(--editor-muted); font-size:12px; font-weight:400; line-height:1.4; }
+        .section-content { padding:2px 0 20px; }
+        .map-details { margin:0 0 16px; }
+        .map-details>summary { min-height:44px; padding:8px 0; font-size:13px; font-weight:500; }
+        .row { margin-bottom:16px; min-width:0; }
+        .toggle-row + .row,.toggle-row + .row-inline { margin-top:8px; }
+        .row:last-child { margin-bottom:0; }
+        .row[hidden] { display:none; }
+        .row-inline { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+        .row-inline:not(:last-child) { margin-bottom:16px; }
+        .row-inline>.row { margin-bottom:0; }
+        label,.field-label { display:block; margin:0 0 6px; color:var(--editor-text); font-size:14px; font-weight:500; }
+        select,input[type="number"],input[type="password"],input[type="text"] { width:100%; min-width:0; min-height:44px; padding:10px 12px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); color:var(--editor-text); font:inherit; font-size:14px; }
+        select { padding-right:28px; text-overflow:ellipsis; }
+        input[type="number"] { font-variant-numeric:tabular-nums; }
+        input::placeholder { color:var(--editor-muted); opacity:1; }
+        input:disabled { opacity:.6; }
+        input[type="color"] { width:100%; height:44px; padding:5px; border:1px solid var(--editor-border); border-radius:8px; background:var(--editor-field); cursor:pointer; }
+        select:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid var(--editor-focus); outline-offset:3px; }
+        .radar-view { min-width:0; margin:0 0 16px; padding:0; border:0; }
+        .radar-view legend { padding:0; }
+        .segmented { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:3px; border:1px solid var(--editor-border); border-radius:10px; background:var(--editor-field); }
+        .segment { position:relative; display:flex; align-items:center; justify-content:center; min-height:44px; margin:0; padding:6px 10px; border-radius:7px; color:var(--editor-muted); font-size:14px; font-weight:500; text-align:center; cursor:pointer; }
+        .segment input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+        .segment:has(input:checked) { background:var(--bom-surface); color:var(--editor-text); box-shadow:0 1px 3px #0003; }
+        .segment:has(input:focus-visible) { outline:2px solid var(--editor-focus); outline-offset:2px; }
+        .station-row { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
+        .station-row.has-range { grid-template-columns:minmax(0,1fr) 8.5rem; }
+        .station-row .row { margin-bottom:0; }
+        .combobox { position:relative; display:grid; align-items:stretch; }
+        .combobox input,.station-value { grid-area:1 / 1; }
+        .station-value { display:none; padding:10px 32px 10px 13px; align-self:center; pointer-events:none; overflow-wrap:anywhere; z-index:1; }
+        .combobox:has(input[aria-expanded="false"]) .station-value { display:block; }
+        .combobox:has(.station-value) input[aria-expanded="false"] { color:transparent; caret-color:transparent; }
+        .entity-fields { display:grid; gap:8px; }
+        .entity-fields > * { display:block; min-width:0; width:100%; }
+        .combobox input { padding-right:32px; text-overflow:ellipsis; }
+        .combobox::after { content:''; position:absolute; right:14px; top:50%; width:6px; height:6px; margin-top:-5px; border-right:1.5px solid var(--editor-muted); border-bottom:1.5px solid var(--editor-muted); transform:rotate(45deg); pointer-events:none; }
+        .station-options { position:absolute; z-index:5; left:0; right:0; top:calc(100% + 4px); max-height:min(320px,55vh); overflow:auto; overscroll-behavior:contain; padding:4px; border:1px solid var(--editor-border); border-radius:8px; background:var(--bom-surface); box-shadow:0 8px 24px #0003; }
+        .station-options[hidden] { display:none; }
+        .station-option { display:grid; align-content:center; gap:1px; min-height:44px; padding:8px 10px; border-radius:6px; cursor:pointer; }
+        .station-option.is-active { background:var(--bom-hover); }
+        .station-option[aria-selected="true"] .option-name { font-weight:600; }
+        .option-name { min-width:0; }
+        .option-meta { color:var(--editor-muted); font-size:12px; }
+        .station-empty { padding:10px; color:var(--editor-muted); font-size:13px; }
+        .toggle-row { position:relative; display:flex; align-items:center; justify-content:space-between; min-height:44px; gap:20px; margin:0; padding:8px 0; cursor:pointer; font-weight:400; }
+        .toggle-label { min-width:0; color:var(--editor-text); font-size:14px; line-height:1.45; }
+        .toggle { position:relative; display:block; width:40px; height:24px; flex:none; }
+        .toggle input { position:absolute; z-index:1; inset:-10px -2px; width:44px; height:44px; margin:0; opacity:0; cursor:pointer; }
+        .toggle-slider { position:absolute; inset:0; background:var(--editor-switch-off); border-radius:12px; }
+        .toggle-slider::before { position:absolute; content:''; height:18px; width:18px; left:3px; top:3px; background:#fff; border-radius:50%; box-shadow:0 1px 2px #0003; }
+        .toggle input:focus-visible+.toggle-slider { outline:2px solid var(--editor-focus); outline-offset:3px; }
+        .toggle input:checked+.toggle-slider { background:var(--editor-accent); }
+        .toggle input:checked+.toggle-slider::before { transform:translateX(16px); background:var(--editor-switch-on-thumb); }
+        .help-text { margin:6px 0 12px; color:var(--editor-muted); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
+        .help-text:last-child { margin-bottom:0; }
+        .editor-warning { padding:8px 10px; border-left:3px solid var(--warning-color, #e59b0c); border-radius:4px; background:color-mix(in srgb, var(--warning-color, #e59b0c) 10%, transparent); color:var(--editor-text); }
+        .help-text a { color:var(--editor-link); text-underline-offset:2px; }
+        .layer-list { max-height:360px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; padding:2px 8px 2px 4px; border:1px solid var(--editor-border); border-radius:8px; }
+        .layer-group-title { margin:16px 0 4px; padding:0 0 5px; border-bottom:1px solid var(--editor-border); color:var(--editor-muted); font-size:12px; font-weight:600; line-height:1.5; }
+        .layer-group-title:first-child { margin-top:8px; }
+        @media (pointer:coarse) {
+          .help-text a { display:flex; align-items:center; width:fit-content; min-height:44px; min-width:44px; }
+        }
+        @container (max-width:32rem) {
+          .station-row.has-range { grid-template-columns:minmax(0,1fr); }
+        }
+        @container (max-width:390px) {
+          .row-inline { grid-template-columns:1fr; gap:16px; }
+          select,input[type="number"],input[type="password"],input[type="text"],.station-value { font-size:16px; }
+        }
+      </style>
+      <div class="editor">
+        <div class="section">
+          ${this._renderRadarSource(cfg)}
+          ${stationMode ? '' : defaultLayer}
+          <div class="row">
+            <label for="map_height">Card height (px)</label>
+            ${stationFrames
+              ? `<input type="number" id="map_height" min="150" max="800" placeholder="Fits the radar" aria-describedby="map-height-help" value="${escapeHtml(Number.isFinite(Number(cfg.map_height)) && !isBlankConfigValue(cfg.map_height) ? cfg.map_height : '')}">`
+              : `<input type="number" id="map_height" min="150" max="800" value="${escapeHtml(cfg.map_height || 300)}">`}
+            ${stationFrames ? '<div class="help-text" id="map-height-help">Leave blank to fit the picture to the card width. In a panel view it also fits the screen height.</div>' : ''}
+            ${stationFrames && (isBlankConfigValue(cfg.map_height) || cfg.map_height === 'auto') && typeof cfg.grid_options?.rows === 'number'
+              ? '<div class="help-text" id="saved-size-help">This card has a height saved under <strong>Layout</strong>, so the picture shrinks to fit it. Turn on <strong>Fit height to content</strong> there to fill the card width.</div>' : ''}
+          </div>
+        </div>
+        <details class="section" data-section="playback" ${this._openSections.has('playback') ? 'open' : ''}>
+          <summary><span><span class="section-title">Playback</span><span class="section-description">Start mode, speed and history</span></span></summary>
+          <div class="section-content">
+          ${this._toggle('show_playback', 'Show playback controls', cfg.show_playback !== false)}
+          ${this._toggle('show_scrubber', 'Show timeline handle', cfg.show_scrubber === true, 'scrubber-help')}
+          <div class="help-text" id="scrubber-help">Adds a small handle you can drag to move through the frames. Tapping the timeline works either way.</div>
+          <div class="row">
+            <label for="startup_playback">When the card opens</label>
+            <select id="startup_playback" aria-describedby="startup-playback-help">
+              <option value="" ${cfg.startup_playback === undefined ? 'selected' : ''}>Follow device setting</option>
+              ${STARTUP_PLAYBACK_OPTIONS.map(([value, label]) =>
+                `<option value="${value}" ${cfg.startup_playback !== undefined && normalizeStartupPlayback(cfg.startup_playback) === value ? 'selected' : ''}>${label}</option>`
+              ).join('')}
+            </select>
+            <div class="help-text" id="startup-playback-help">${cfg.startup_playback === undefined ? 'Plays continuously unless your device uses reduced motion. ' : ''}Pictures still update while paused.</div>
+          </div>
+          <div class="row">
+            <label for="frame_count">Frames per loop</label>
+            ${stationFrames ? `<input type="number" id="frame_count" min="1" max="${MAX_STATION_FRAMES}" aria-describedby="frame-count-help" placeholder="${DEFAULT_STATION_FRAMES}" value="${escapeHtml(stationFrameCount)}">
+            <div class="help-text" id="frame-count-help">${stationIntegration
+              ? `Leave blank for up to 90 min, or choose up to ${formatNumber(MAX_STATION_FRAMES, this._hass?.locale)} frames (2 hours).`
+              : `Starts with up to ${formatNumber(DIRECT_STATION_MAX_FRAMES, this._hass?.locale)} frames. Leave blank for up to 90 min as the dashboard stays open.`}</div>`
+              : `<input type="number" id="frame_count" min="1" max="${MAX_MOSAIC_FRAMES}" value="${escapeHtml(frameCount)}">`}
+          </div>
+          ${stationMode ? '' : forecastFrames}
+          <div class="row-inline">
+            <div class="row">
+              <label for="frame_delay">Time per frame (ms)</label>
+              <input type="number" id="frame_delay" min="100" max="2000" step="50" value="${escapeHtml(cfg.frame_delay || 500)}">
+            </div>
+            <div class="row">
+              <label for="restart_delay">Pause between loops (ms)</label>
+              <input type="number" id="restart_delay" min="500" max="5000" step="100" value="${escapeHtml(cfg.restart_delay || 1500)}">
+            </div>
+          </div>
+          </div>
         </details>
+
+        ${stationMode ? '' : nationalSettings}
+
+        <details class="section" data-section="display" ${this._openSections.has('display') ? 'open' : ''}>
+          <summary><span><span class="section-title">Appearance</span><span class="section-description">Theme, colours and controls</span></span></summary>
+          <div class="section-content">
+          <div class="row">
+            <label for="ui_theme">Control theme</label>
+            <select id="ui_theme" aria-describedby="ui-theme-help">
+              ${[['auto', 'Follow dashboard'], ['light', 'Light'], ['dark', 'Dark']].map(([value, label]) =>
+                `<option value="${value}" ${normalizeUiTheme(cfg.ui_theme) === value ? 'selected' : ''}>${label}</option>`
+              ).join('')}
+            </select>
+            <div class="help-text" id="ui-theme-help">Use your dashboard colours or choose a light or dark palette.</div>
+          </div>
+          <div class="row">
+            <label for="chrome_opacity">Controls opacity (%)</label>
+            <input type="number" id="chrome_opacity" min="20" max="100" step="5" aria-describedby="controls-opacity-help" value="${escapeHtml(Number(((cfg.chrome_opacity ?? 1) * 100).toFixed(6)))}">
+            <div class="help-text" id="controls-opacity-help">Panels and text stay readable at lower settings.</div>
+          </div>
+          ${this._toggle('auto_hide_controls', 'Hide idle controls', cfg.auto_hide_controls === true, 'auto-hide-controls-help')}
+          <div class="help-text" id="auto-hide-controls-help">Controls hide after 10 seconds. Tap or move the pointer to show them.</div>
+          ${this._toggle('square_style', 'Square corners', cfg.square_style === true)}
+          ${this._toggle('show_layer_label', 'Show title', cfg.show_layer_label === true)}
+          ${this._toggle('use_custom_accent_color', 'Custom accent colour', Boolean(cfg.accent_color))}
+          ${cfg.accent_color ? `
+            <div class="row">
+              <label for="accent_color">Accent colour</label>
+              <input type="color" id="accent_color" value="${escapeHtml(cfg.accent_color || DEFAULT_UI_ACCENT_COLOR)}">
+            </div>
+          ` : ''}
+          </div>
+        </details>
+
+        ${stationMode ? `
+          <details class="section" data-section="fallback" ${this._openSections.has('fallback') ? 'open' : ''}>
+            <summary><span><span class="section-title">National map</span><span class="section-description">Map settings and saved weather layers</span></span></summary>
+            <div class="section-content">
+              ${defaultLayer}
+              <p class="help-text">If Classic radar is unavailable, the card shows the National map. It uses Rain rate when selected above, or Rain reflectivity for any other layer.</p>
+              ${nationalSettings}
+              <details class="map-details" data-section="national-forecast" ${this._openSections.has('national-forecast') ? 'open' : ''}>
+                <summary>Forecast settings for National map view</summary>
+                ${forecastFrames}
+              </details>
+            </div>
+          </details>
+        ` : ''}
       </div>
     `;
 
@@ -4133,14 +4650,14 @@ class BomRadarCardEditor extends HTMLElement {
     ];
     fields.forEach(id => {
       const el = this.shadowRoot.getElementById(id);
-      if (el) el.addEventListener('change', () => this._valueChanged());
+      if (el) el.addEventListener('change', () => this._valueChanged(id));
     });
 
     const toggles = [
       'auto_hide_controls', 'lock_map',
       'show_marker', 'show_zoom', 'show_recenter', 'show_layer_switcher', 'show_playback',
       'show_legend', 'show_weather_legend', 'show_legend_button', 'show_bom_boundaries', 'show_place_names', 'square_style', 'show_layer_label', 'show_attribution', 'allow_overzoom', 'use_custom_accent_color', 'use_custom_location_color',
-      'show_lightning', 'lightning_pulse', 'show_radar_coverage', 'show_range_rings',
+      'show_lightning', 'lightning_pulse', 'show_radar_coverage', 'show_range_rings', 'show_range_switch', 'show_scrubber',
     ];
     toggles.forEach(id => {
       const el = this.shadowRoot.getElementById(id);
@@ -4160,6 +4677,7 @@ class BomRadarCardEditor extends HTMLElement {
       this.shadowRoot.getElementById(id)?.addEventListener('change', () => this._valueChanged('radar_view'));
     });
     this.shadowRoot.getElementById('station_range')?.addEventListener('change', () => this._valueChanged('station_range'));
+    this._bindMarkerEntities(markerIds);
     this._bindStationPicker();
     const layerList = this.shadowRoot.querySelector('.layer-list');
     if (layerList) layerList.scrollTop = layersScrollTop;
@@ -4168,6 +4686,62 @@ class BomRadarCardEditor extends HTMLElement {
       this.shadowRoot.getElementById(focusedId)?.focus({ preventScroll: true });
       this._restoringFocus = false;
     }
+  }
+
+  _bindMarkerEntities(ids) {
+    const list = this.shadowRoot.getElementById('marker-entities');
+    if (list?.localName === 'input') {
+      list.addEventListener('change', () => {
+        const values = list.value.split(/[\s,]+/).filter(Boolean);
+        if (normalizeMarkerEntities(values).length !== new Set(values).size) {
+          list.setCustomValidity('Enter entity IDs such as person.alex, separated by commas.');
+          list.reportValidity();
+          return;
+        }
+        this._saveMarkerEntities(values);
+      });
+      list.addEventListener('input', () => list.setCustomValidity(''));
+      return;
+    }
+
+    const bind = (picker, value, save) => {
+      if (!picker) return;
+      picker.hass = this._hass;
+      picker.value = value;
+      picker.placeholder = 'Choose an entity';
+      picker.setAttribute('aria-labelledby', 'map-entities-label');
+      picker.setAttribute('aria-describedby', 'marker-entities-help');
+      picker.entityFilter = state => /^(person|device_tracker|zone)\./.test(state.entity_id) ||
+        (state.attributes?.latitude != null && state.attributes?.longitude != null);
+      picker.addEventListener('value-changed', event => {
+        event.stopPropagation();
+        save(event.detail.value);
+      });
+    };
+    if (list) {
+      bind(list, ids, values => this._saveMarkerEntities(values));
+    } else {
+      [...ids, ''].forEach((id, index) => {
+        bind(this.shadowRoot.getElementById(`marker-entity-${index}`), id, value => {
+          const next = [...ids];
+          next.splice(index, 1, ...(value ? [value] : []));
+          this._saveMarkerEntities(next);
+        });
+      });
+    }
+  }
+
+  _saveMarkerEntities(ids) {
+    const previous = new Map(normalizeMarkerEntities(this._config.entities).map(item => [item.entity, item]));
+    const entities = normalizeMarkerEntities(ids).map(({ entity }) => {
+      const item = previous.get(entity);
+      return item?.name || item?.color ? item : entity;
+    });
+    const config = { ...this._config };
+    if (entities.length) config.entities = entities;
+    else delete config.entities;
+    this.setConfig(config);
+    this.dispatchEvent(new CustomEvent('config-changed', { bubbles: true, composed: true, detail: { config } }));
   }
 
   _isStationMode(cfg = this._config) {
@@ -4187,9 +4761,8 @@ class BomRadarCardEditor extends HTMLElement {
     const publishing = stationMode && companionLoaded ? this._stationStatus?.publishing ?? null : null;
     if (stationMode && companionLoaded) this._loadStationStatus();
 
-    let pickerText = pickerStation ? `${pickerStation.name} · ${pickerStation.state}` : '';
-    if (!pickerStation && stationMode) pickerText = stationValue;
-    if (unusableRadar) pickerText = retiredRadar ? `${retiredRadar.name} (retired)` : `Unknown radar (${String(cfg.radar_station).trim()})`;
+    let pickerText = pickerStation?.name ?? '';
+    if (unusableRadar) pickerText = retiredRadar ? `${retiredRadar.name} (retired)` : 'Unknown station';
 
     const ranges = pickerStation && stationMode ? [...getStationRanges(pickerStation.id)] : [];
     if (stationMode && requested && pickerStation && !ranges.includes(requested.radiusKm)) ranges.push(requested.radiusKm);
@@ -4197,24 +4770,25 @@ class BomRadarCardEditor extends HTMLElement {
     const showRange = stationMode && ranges.length > 1;
     const rangeLabel = (range) => {
       const id = getStationProductId(pickerStation.id, range);
-      if (!id) return `${range} km · not offered`;
-      return publishing && !publishing.has(id) ? `${range} km · not publishing` : `${range} km`;
+      const distance = `${formatNumber(range, this._hass?.locale)} km`;
+      if (!id) return `${distance} · not offered`;
+      return publishing && !publishing.has(id) ? `${distance} · unavailable` : distance;
     };
 
     const notices = [];
     if (unusableRadar) {
-      notices.push(['radar-station-warning', true, `${escapeHtml(describeUnusableRadarStation(cfg.radar_station))} This card opens at your custom centre or home location until you choose another radar.`]);
+      notices.push(['radar-station-warning', true, `${escapeHtml(describeUnusableRadarStation(cfg.radar_station))} The map uses your coordinates or home location.`]);
     } else if (stationMode && !stationProduct) {
-      notices.push(['station-warning', true, `${escapeHtml(describeUnsupportedStationProduct(stationValue))} The card shows the national map until you choose a station and range.`]);
+      notices.push(['station-warning', true, `${escapeHtml(describeUnsupportedStationProduct(stationValue, this._hass?.locale))} Choose another station or range to use Classic radar.`]);
     } else if (stationMode && publishing && !publishing.has(stationProduct.id)) {
-      notices.push(['station-warning', true, `BOM isn&apos;t publishing ${escapeHtml(stationProduct.label)} right now. Your choice is kept, and the card shows the national map until it returns.`]);
+      notices.push(['station-warning', true, `No current picture for ${escapeHtml(stationLabel(stationProduct, this._hass?.locale))}. The card shows the National map until updates resume.`]);
     }
     const help = !stationMode
-      ? 'Centres the national map on a radar. For that radar&apos;s own picture, choose Classic radar.'
+      ? 'Choose a radar, enter coordinates or leave blank for home.'
       : !stationProduct ? ''
         : companionLoaded
-          ? 'BOM&apos;s classic picture of one radar, with its range rings and place names, loaded through the BOM Radar Station integration.'
-          : `BOM&apos;s classic picture of one radar, with its range rings and place names. The loop starts at 45 minutes and grows while the dashboard stays open. For the full loop straight away, add the <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">BOM Radar Station integration</a>.`;
+          ? 'The BOM Radar Station integration supplies the radar pictures.'
+          : `For more pictures at startup, add the optional integration. <a href="${COMPANION_INSTALL_URL}" target="_blank" rel="noreferrer">Set up the BOM Radar Station integration</a>`;
     const describedBy = [...notices.map(([id]) => id), ...(help ? ['radar-station-help'] : [])].join(' ');
 
     return `
@@ -4230,7 +4804,8 @@ class BomRadarCardEditor extends HTMLElement {
               <div class="row">
                 <label for="radar_station" id="radar-station-label">${stationMode ? 'Station' : 'Centre on a radar'}</label>
                 <div class="combobox">
-                  <input type="text" id="radar_station" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="radar-station-options" aria-describedby="${describedBy}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${stationMode ? 'Search stations or places' : 'Home location · search to choose a radar'}" value="${escapeHtml(pickerText)}">
+                  <input type="text" id="radar_station" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="radar-station-options" aria-describedby="${describedBy}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search stations or places" value="${escapeHtml(pickerText)}">
+                  ${pickerText ? `<span class="station-value" aria-hidden="true">${escapeHtml(pickerText)}</span>` : ''}
                   <div class="station-options" id="radar-station-options" role="listbox" aria-labelledby="radar-station-label" hidden></div>
                 </div>
               </div>
@@ -4244,6 +4819,8 @@ class BomRadarCardEditor extends HTMLElement {
             ${notices.map(([id, warning, html]) => `<div class="help-text${warning ? ' editor-warning' : ''}" id="${id}" role="status">${html}</div>`).join('')}
             ${help ? `<div class="help-text" id="radar-station-help">${help}</div>` : ''}
           </div>
+          ${stationMode && showRange ? `${this._toggle('show_range_switch', 'Show range in playback bar', cfg.show_range_switch !== false, 'range-switch-help')}
+          <div class="help-text" id="range-switch-help">The card returns to its saved range when it reloads.</div>` : ''}
           ${!stationMode && selectedRadar ? `${this._toggle('show_range_rings', 'Distance rings around radar', cfg.show_range_rings === true, 'range-rings-help')}
           <div class="help-text" id="range-rings-help">Shown at zoom 6 and above on the observed rain layers. Rings mark distance, not coverage.</div>` : ''}
           ${stationMode ? '' : `<div class="row-inline">
@@ -4317,13 +4894,15 @@ class BomRadarCardEditor extends HTMLElement {
     let active = -1;
 
     const meta = (station) => {
-      if (!station.id) return 'Default';
+      if (!station.id) return 'Dashboard home';
       if (!stationMode) return station.state;
       const ranges = getStationRanges(station.id);
       if (publishing && !ranges.some((range) => publishing.has(getStationProductId(station.id, range)))) {
-        return `${station.state} · not publishing`;
+        return `${station.state} · unavailable`;
       }
-      return `${station.state} · ${ranges[0]}–${ranges.at(-1)} km`;
+      const first = formatNumber(ranges[0], this._hass?.locale);
+      const last = formatNumber(ranges.at(-1), this._hass?.locale);
+      return `${station.state} · ${first === last ? first : `${first}–${last}`} km`;
     };
     const syncActive = () => {
       listbox.querySelectorAll('[role="option"]').forEach((option) => {
@@ -4363,7 +4942,7 @@ class BomRadarCardEditor extends HTMLElement {
     const choose = (index) => {
       const station = results[index];
       if (!station) return;
-      input.value = station.id ? `${station.name} · ${station.state}` : '';
+      input.value = station.id ? station.name : '';
       this._renderPending = false;
       close(false);
       if (station.id !== currentId) this._chooseRadarStation(station.id);
@@ -4433,15 +5012,12 @@ class BomRadarCardEditor extends HTMLElement {
     const stationRadio = get('radar_view_station');
     const view = (stationRadio ? stationRadio.checked : this._isStationMode()) ? 'station' : 'national';
     const saved = normalizeStationProductValue(this._config.station_product);
-    const wasStation = saved !== '';
     const picked = source === 'radar_station' ? this._pickedStation : undefined;
+    if (source === 'radar_view' && this._isStationMode() !== (view === 'station')) {
+      this._switchRadarView(config, view);
+      return view;
+    }
     if (view === 'national') {
-      if (wasStation && source === 'radar_view') {
-        delete config.station_product;
-        const station = getRadarStation(parseStationProductId(saved)?.radarId);
-        if (station) config.radar_station = station.id;
-        return 'national';
-      }
       if (picked !== undefined) {
         if (picked === '') delete config.radar_station;
         else config.radar_station = picked;
@@ -4449,16 +5025,6 @@ class BomRadarCardEditor extends HTMLElement {
       return null;
     }
     const publishing = this._stationStatus?.publishing ?? null;
-    if (!wasStation) {
-      // Start from the centred radar, or the one nearest home.
-      const centred = getRadarStation(config.radar_station);
-      const start = (centred && getStationRanges(centred.id).length ? centred : null) ??
-        getNearestRadarStation(this._hass?.config?.latitude, this._hass?.config?.longitude, getStationsWithProducts()) ??
-        getRadarStation('4');
-      config.station_product = getStationProductId(start.id, getDefaultStationRange(start.id, publishing));
-      delete config.radar_station;
-      return 'station';
-    }
     if (picked) {
       // Keep the chosen range where the new radar offers it.
       const current = parseStationProductId(saved);
@@ -4474,6 +5040,46 @@ class BomRadarCardEditor extends HTMLElement {
       }
     }
     return null;
+  }
+
+  _switchRadarView(config, view) {
+    const keys = ['map_height', 'station_product', 'radar_station', 'center_latitude', 'center_longitude'];
+    const previous = {};
+    for (const key of keys) {
+      if (Object.hasOwn(this._config, key)) previous[key] = this._config[key];
+    }
+    // A height saved in the dashboard layout belongs to the view it was set for.
+    const setSavedRows = (rows) => {
+      const { rows: current, ...gridOptions } = config.grid_options ?? {};
+      if (rows !== undefined) gridOptions.rows = rows;
+      if (Object.keys(gridOptions).length) config.grid_options = gridOptions;
+      else delete config.grid_options;
+    };
+    this._viewSettings.set(view === 'national' ? 'station' : 'national', { settings: previous, rows: this._config.grid_options?.rows });
+    const remembered = this._viewSettings.get(view);
+    if (remembered) {
+      for (const key of keys) delete config[key];
+      Object.assign(config, remembered.settings);
+      setSavedRows(remembered.rows);
+      return;
+    }
+
+    // On the first visit, keep the radar when possible and use the new view's default height.
+    delete config.map_height;
+    if (view === 'national') {
+      const station = getRadarStation(parseStationProductId(config.station_product)?.radarId);
+      delete config.station_product;
+      if (station) config.radar_station = station.id;
+      return;
+    }
+    // A height saved for the national map would squeeze the square picture.
+    if (typeof config.grid_options?.rows === 'number') setSavedRows(undefined);
+    const centred = getRadarStation(config.radar_station);
+    const start = (centred && getStationRanges(centred.id).length ? centred : null) ??
+      getNearestRadarStation(this._hass?.config?.latitude, this._hass?.config?.longitude, getStationsWithProducts()) ??
+      getRadarStation('4');
+    config.station_product = getStationProductId(start.id, getDefaultStationRange(start.id, this._stationStatus?.publishing));
+    delete config.radar_station;
   }
 
   _toggle(id, label, checked, describedBy = '') {
@@ -4492,8 +5098,6 @@ class BomRadarCardEditor extends HTMLElement {
     const config = { ...this._config };
 
     const get = (id) => this.shadowRoot.getElementById(id);
-
-    const viewChange = this._applyRadarSource(config, source);
 
     const layer = get('layer');
     if (layer) config.layer = layer.value;
@@ -4577,9 +5181,9 @@ class BomRadarCardEditor extends HTMLElement {
     if (uiTheme === 'auto') delete config.ui_theme;
     else config.ui_theme = uiTheme;
 
-    const startupPlayback = normalizeStartupPlayback(get('startup_playback')?.value);
-    if (startupPlayback === 'loop') delete config.startup_playback;
-    else config.startup_playback = startupPlayback;
+    const startupPlayback = get('startup_playback')?.value;
+    if (startupPlayback) config.startup_playback = normalizeStartupPlayback(startupPlayback);
+    else delete config.startup_playback;
 
     const forecastStep = get('forecast_step_hours');
     if (forecastStep) {
@@ -4617,7 +5221,7 @@ class BomRadarCardEditor extends HTMLElement {
 
     Object.entries(numFields).forEach(([id, type]) => {
       const el = get(id);
-      if (!el) return;
+      if (!el || (id === 'map_height' && source !== id)) return;
       if (el.value === '') {
         delete config[id];
       } else {
@@ -4625,6 +5229,7 @@ class BomRadarCardEditor extends HTMLElement {
       }
     });
 
+    const viewChange = this._applyRadarSource(config, source);
     // Switching view resets a loop length the other view cannot use: a full
     // national loop becomes classic radar's own default, and a longer classic
     // loop returns to the national nine. A shorter loop someone chose is kept.
@@ -4632,18 +5237,23 @@ class BomRadarCardEditor extends HTMLElement {
       (viewChange === 'national' && config.frame_count > MAX_MOSAIC_FRAMES)) {
       delete config.frame_count;
     }
-    // Classic radar fits its square picture; the national map has its own height.
-    if (viewChange) delete config.map_height;
 
     const toggleFields = [
       'auto_hide_controls', 'lock_map',
       'show_marker', 'show_zoom', 'show_recenter', 'show_layer_switcher', 'show_playback',
       'show_legend', 'show_weather_legend', 'show_legend_button', 'show_bom_boundaries', 'show_place_names', 'square_style', 'show_layer_label', 'show_attribution', 'allow_overzoom',
-      'show_lightning', 'lightning_pulse', 'show_radar_coverage', 'show_range_rings',
+      'show_lightning', 'lightning_pulse', 'show_radar_coverage', 'show_range_rings', 'show_range_switch', 'show_scrubber',
     ];
     toggleFields.forEach(id => {
       const el = get(id);
-      if (el) config[id] = el.checked;
+      if (!el) return;
+      if (id === 'show_range_switch' && el.checked && this._config[id] === undefined) return;
+      // Off is the default, so it is only written while someone has it on.
+      if (id === 'show_scrubber' && !el.checked) {
+        delete config[id];
+        return;
+      }
+      config[id] = el.checked;
     });
 
     const maxDisplayZoom = getConfiguredMaxDisplayZoom(config);
@@ -4682,7 +5292,7 @@ if (!window.customCards.some((card) => card.type === 'bom-radar-card')) {
   window.customCards.push({
     type: 'bom-radar-card',
     name: 'BOM Radar Card',
-    description: 'Australian Bureau of Meteorology weather layers using native BOM WMTS tiles',
+    description: 'Australian radar and weather maps from the Bureau of Meteorology',
     preview: true,
     documentationURL: 'https://github.com/AshtonAU/bom-radar-card',
   });

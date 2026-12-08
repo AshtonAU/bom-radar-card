@@ -25,9 +25,9 @@ test('gradient colours come from the selected product table in their original or
 
 test('shared colours do not erase distinct reflectivity and rain-rate meaning', () => {
   assert.equal(getLegendConfig('reflectivity').unit, 'dBZ');
-  assert.match(getLegendConfig('reflectivity').ariaLabel, /radar echoes; qualitative/);
+  assert.match(getLegendConfig('reflectivity').ariaLabel, /weaker to stronger radar echoes/);
   assert.equal(getLegendConfig('rain_rate').unit, 'mm/h');
-  assert.match(getLegendConfig('rain_rate').ariaLabel, /rainfall; qualitative/);
+  assert.match(getLegendConfig('rain_rate').ariaLabel, /lighter to heavier rain/);
 });
 
 test('does not invent colour strips for direction products or unknown keys', () => {
@@ -94,7 +94,7 @@ test('all 24 numerical layers smoothly interpolate their own palettes from zero 
     assert.equal(Number(stops.at(-1)[4]), 100);
     assert.deepEqual(stops.map(stop => stop.slice(1, 4).map(Number)), legend.bands.map(({ rgba }) => rgba.slice(0, 3)));
     assert.ok(stops.slice(1).every((stop, i) => Number(stop[4]) > Number(stops[i][4])));
-    assert.match(legend.ariaLabel, /not a numerical axis/);
+    assert.match(legend.ariaLabel, /colours from low to high/);
     numeric += 1;
   }
   assert.equal(numeric, 24);
@@ -121,6 +121,14 @@ test('exact labels and units stay accessible and HTML boundaries are escaped', (
   assert.match(html, /&gt; 45 °C/);
   assert.match(renderLegendHtml('wind_speed_kmh'), /km\/h/);
   assert.match(renderLegendHtml('wind_speed_kt'), / kt/);
-  assert.match(renderLegendHtml('heatwave_severity'), /Low; Severe; Extreme/);
+  assert.match(renderLegendHtml('heatwave_severity'), /Low, Severe, Extreme/);
   assert.doesNotMatch(renderLegendHtml('snow'), /Snow icon|Heavy snow icon/);
+});
+
+test('the strip and expanded key use the same localised band limits', () => {
+  const locale = { language: 'en-AU', number_format: 'decimal_comma' };
+  assert.match(getLegendConfig('forecast_rain_50pct_3hr', { language: 'ar-EG' }).ariaLabel, /٥٠%/);
+  for (const render of [renderLegendHtml, renderLegendBandsHtml]) {
+    assert.match(render('accumulation_1hr', locale), /0,2–0,5 mm/);
+  }
 });
