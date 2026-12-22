@@ -108,7 +108,7 @@ import { getLayerPickerBounds } from './layer-picker-layout.js';
 import { UI_THEME_CSS, getUiTheme, normalizeUiTheme, syncUiTheme, observeUiTheme } from './ui-theme.js';
 import { createAutoHideControls } from './auto-hide-controls.js';
 
-const CARD_VERSION = '1.18.0';
+const CARD_VERSION = '1.18.1';
 const DEFAULT_ACCENT_COLOR = '#00BCD4';
 const DEFAULT_UI_ACCENT_COLOR = '#F8FAFC';
 
@@ -130,6 +130,8 @@ const MAX_OVERZOOM_DISPLAY_ZOOM = 10;
 const MAX_MAP_HEIGHT = 4096;
 const MAX_TIMEOUT_DELAY_MS = 2147483647;
 const RADAR_REFRESH_INTERVAL_MS = 300000;
+// A forecast stays useful well after a refresh is missed.
+const FORECAST_WARNING_AGE_MS = 60 * 60_000;
 const AUTO_HEIGHT_ESTIMATE = 460;
 // BOM's national products hold nine frames. Its station feed holds roughly 85
 // to 130 minutes of five-minute frames, so station cards play 90 minutes by
@@ -3681,12 +3683,22 @@ class BomRadarCard extends HTMLElement {
     if (!this._radarLayers.length) return this._radarLoadAttempted && this._radarUpdateFailed ? 'unavailable' : 'loading';
     const states = this._getFrameStates();
     if (states.every((state) => state === FRAME_FAILED)) return 'unavailable';
-    if (this._radarUpdateFailed) return 'stale';
+    if (this._radarUpdateFailed && this._isRadarOverdue()) return 'stale';
     if (this._committedSource !== 'station' &&
       ((this._getStationProduct() && this._stationProblem) || this._config.station_product_unsupported)) return 'fallback';
     // A refresh can commit while its newest observation failed (for example
     // when older frames are still cached offline); the data is then not current.
-    return this._isDisplayingObservations() && states.at(-1) === FRAME_FAILED ? 'stale' : 'ready';
+    return this._isDisplayingObservations() && states.at(-1) === FRAME_FAILED && this._isRadarOverdue() ? 'stale' : 'ready';
+  }
+
+  // One late picture is normal, so the warning waits until the newest one is
+  // older than BOM's usual delay, two missed pictures and a refresh interval.
+  _isRadarOverdue() {
+    const age = this._getRadarDataAgeMs();
+    if (age === null) return true;
+    if (!this._isDisplayingObservations()) return age >= FORECAST_WARNING_AGE_MS;
+    const { fallbackLagMinutes = 0, fallbackStepMinutes = 5 } = this._getDisplayedLayerConfig();
+    return age >= (fallbackLagMinutes + 2 * fallbackStepMinutes) * 60_000 + RADAR_REFRESH_INTERVAL_MS;
   }
 
   _getRadarDataAgeMs() {

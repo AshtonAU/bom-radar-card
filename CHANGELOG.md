@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.18.1 - 2026-12-22
+
+### Changed
+
+- "No new picture from BOM" only appears once the newest picture is overdue,
+  about 20 minutes old. One late picture no longer shows a warning.
+- The README shows what the card looks like.
+
 ## v1.18.0 - 2026-12-22
 
 ### Added
