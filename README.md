@@ -10,11 +10,17 @@ Native Australian Bureau of Meteorology radar and weather layers for Home Assist
 [![CI](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml/badge.svg)](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Current release: v1.18.0**
+**Current release: v1.18.1**
 
 </div>
 
 BOM Radar Card is a modern replacement for older Home Assistant radar cards that depended on the discontinued `api.weather.bom.gov.au` stack. It uses BOM's current public WMTS and MapServer services, with an interactive Leaflet map, animation, forecast layers, optional lightning, and a visual editor.
+
+| National map | Classic radar |
+| --- | --- |
+| ![National map with rain, town names and two people on a phone-sized card](docs/images/national-map.png) | ![Classic radar for Mount Stapylton with the playback bar and range selector](docs/images/classic-radar.png) |
+
+Radar imagery © Bureau of Meteorology.
 
 > [!NOTE]
 > **v1.18.0 adds a range switch to Classic radar and can show people and devices on the national map.** Classic radar also fits wall tablet panel views. Your existing settings keep working. See the [changelog](CHANGELOG.md) for details.
@@ -747,7 +753,7 @@ The BOM weather layer and third-party basemap are separate services. A CARTO `AP
 
 ### The card says “No new picture from BOM” or “Weather map unavailable”
 
-**No new picture from BOM · 20 min old** means the last refresh could not load a newer picture. The card keeps the last complete pictures and shows the age of the newest one. BOM's pictures sometimes arrive late, so this usually clears by itself. The card tries again every five minutes. Forecast layers say **No new forecast from BOM** and how long ago the forecast loaded.
+**No new picture from BOM · 20 min old** means the last refresh could not load a newer picture. The card keeps the last complete pictures and shows the age of the newest one. BOM's pictures sometimes arrive late, so this usually clears by itself. The card tries again every five minutes, and only warns once the newest picture is about 20 minutes old (25 for rain reflectivity). Forecast layers warn after an hour and say **No new forecast from BOM** and how long ago the forecast loaded.
 
 **Weather map unavailable · retrying** means no complete weather map has loaded for this view yet. The message clears when the next picture loads.
 

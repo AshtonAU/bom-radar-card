@@ -4107,11 +4107,23 @@ test('losing the network keeps the previous frames with their actual time and ag
   setConnected(card, false);
 });
 
+test('a failed forecast refresh only warns after an hour', async () => {
+  const harness = createHarness();
+  const card = await initializeCard(harness, issueConfig({ frame_count: 1, layer: 'forecast_rain_chance_daily' }));
+  card._markRadarUpdateFailed();
+  assert.equal(radarStatus(card), null);
+  setClockOffset(harness, 61 * 60_000);
+  card._syncRadarStatus();
+  assert.match(radarStatus(card).textContent, /^No new forecast from BOM · loaded 1 h ago$/);
+  setConnected(card, false);
+});
+
 test('a refresh that never completes is abandoned after a bounded wait', async () => {
   let stalled = false;
   const harness = createHarness({ tileResponder: () => (stalled ? undefined : true) });
   const card = await initializeCard(harness, issueConfig());
   const originalLayers = [...card._radarLayers];
+  setClockOffset(harness, 25 * 60_000);
   stalled = true;
   const refresh = card._refreshData();
   await flushUntil(() => harness.scheduler.activeTimeoutDelays().includes(20_000));
@@ -4151,7 +4163,10 @@ test('one failed visible tile keeps its frame off screen and out of playback', a
   assert.equal(card._radarLayers[newest].opacity, 0);
   const dots = timeline(card).children;
   assert.ok(dots[newest].classList.contains('unavailable'));
-  assert.equal(radarStatus(card).dataset.state, 'stale', 'the newest observation is missing, so data is not current');
+  assert.equal(radarStatus(card), null, 'one late picture is normal and gets no warning');
+  setClockOffset(harness, 25 * 60_000);
+  card._syncRadarStatus();
+  assert.equal(radarStatus(card).dataset.state, 'stale', 'the newest picture is overdue');
   assert.match(radarStatus(card).textContent, /^No new picture from BOM · \d+ min old$/);
   const labelBefore = timeLabel(card);
   scrubToFrame(card, newest);
@@ -4840,7 +4855,7 @@ test('an unchanged station manifest retries frames that failed to load', async (
   assert.equal(card._committedSource, 'station');
   assert.equal(card._currentFrame, 7, 'the newest frame failed, so the one before it is shown');
   assert.equal(failedDots(card), 2);
-  assert.equal(radarStatus(card).dataset.state, 'stale');
+  assert.equal(radarStatus(card), null, 'one missing picture is not a warning');
 
   // The integration's frames are the same, and now decode.
   api.corrupt.clear();
@@ -4930,8 +4945,12 @@ test('a station poll that recovers with unchanged frames clears the failed fallb
   await failTilesThroughRetry(harness, 18);
   await refresh;
   assert.equal(card._committedSource, 'station');
+  assert.equal(radarStatus(card), null, 'the pictures are still recent');
+  setClockOffset(harness, 25 * 60_000);
+  card._syncRadarStatus();
   assert.equal(radarStatus(card).dataset.state, 'stale');
 
+  setClockOffset(harness, 0);
   offline = false;
   api.offline = false;
   await card._refreshStation();
@@ -5516,7 +5535,9 @@ test('a failed refresh of a station card\'s fallback never rolls back its saved 
   assert.ok(card._radarLayers.every((layer, index) => layer === fallbackLayers[index]), 'the fallback frames stay');
   assert.match(String(harness.consoleMessages.warn.at(-1)[0]), /Refresh failed/);
   assert.ok(harness.consoleMessages.warn.every(([message]) => !/Failed to switch/.test(String(message))));
-  assert.equal(radarStatus(card).dataset.state, 'stale', 'the fallback is marked not updated');
+  setClockOffset(harness, 25 * 60_000);
+  card._syncRadarStatus();
+  assert.equal(radarStatus(card).dataset.state, 'stale', 'an overdue fallback is marked');
 
   // The next tick still refreshes observed radar, and recovers.
   control.mode = 'ok';
