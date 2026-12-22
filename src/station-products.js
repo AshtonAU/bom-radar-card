@@ -2,7 +2,9 @@
 // by the optional BOM Radar Station companion integration through
 // authenticated Home Assistant endpoints. Which ranges each radar offers comes
 // from the catalogue shared with the integration (station-catalogue.js).
+import { throwIfAborted } from './abort.js';
 import { getRadarStation, RADAR_STATIONS } from './radar-stations.js';
+import { sharedStationRequest } from './shared-station-request.js';
 import { STATION_RANGES_KM } from './station-catalogue.js';
 
 export { STATION_CATALOGUE_SURVEYED } from './station-catalogue.js';
@@ -202,31 +204,25 @@ export function withStationDeadline(work, ms, what, onTimeout = () => {}) {
 const sharedImages = new Map();
 
 function forgetSharedImage(path, pending) {
-  if (sharedImages.get(path) === pending) sharedImages.delete(path);
+  if (sharedImages.get(path)?.promise === pending) sharedImages.delete(path);
 }
 
-export function fetchStationImage(hass, path) {
-  const cached = sharedImages.get(path);
-  if (cached) {
-    sharedImages.delete(path);
-    sharedImages.set(path, cached);
-    return cached;
+export function fetchStationImage(hass, path, signal) {
+  throwIfAborted(signal);
+  let entry = sharedImages.get(path);
+  sharedImages.delete(path);
+  if (!entry || entry.signal.aborted) {
+    entry = sharedStationRequest(controller => withStationDeadline(
+      hass.fetchWithAuth(path, { signal: controller.signal }).then(async response => {
+        if (!response?.ok) throw new Error(`Station image request failed (${response?.status ?? 'no response'})`);
+        return response.blob();
+      }), STATION_IMAGE_TIMEOUT_MS, 'Station image request', () => controller.abort(),
+    ));
+    entry.promise.catch(() => forgetSharedImage(path, entry.promise));
   }
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const request = Promise.resolve()
-    .then(() => hass.fetchWithAuth(path, controller ? { signal: controller.signal } : undefined))
-    .then(async (response) => {
-      if (!response?.ok) throw new Error(`Station image request failed (${response?.status ?? 'no response'})`);
-      return response.blob();
-    });
-  const pending = withStationDeadline(request, STATION_IMAGE_TIMEOUT_MS, 'Station image request', () => {
-    forgetSharedImage(path, pending);
-    controller?.abort();
-  });
-  sharedImages.set(path, pending);
-  pending.catch(() => forgetSharedImage(path, pending));
+  sharedImages.set(path, entry);
   while (sharedImages.size > SHARED_IMAGE_CACHE_LIMIT) sharedImages.delete(sharedImages.keys().next().value);
-  return pending;
+  return entry.subscribe(signal);
 }
 
 export function clearSharedStationImages() {
@@ -242,7 +238,8 @@ export function clearSharedStationImages() {
 export function loadStationImage(hass, path, image, size, minSize = size) {
   let objectUrl = null;
   let disposed = false;
-  const fetched = fetchStationImage(hass, path);
+  const controller = new AbortController();
+  const fetched = fetchStationImage(hass, path, controller.signal);
   const ready = fetched
     .then((blob) => {
       if (disposed) throw new Error('Station image released');
@@ -271,6 +268,7 @@ export function loadStationImage(hass, path, image, size, minSize = size) {
     ready,
     dispose() {
       disposed = true;
+      controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       objectUrl = null;
     },

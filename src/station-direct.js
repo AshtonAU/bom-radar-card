@@ -17,6 +17,8 @@
  * grows for as long as the dashboard stays open.
  */
 
+import { throwIfAborted } from './abort.js';
+import { sharedStationRequest } from './shared-station-request.js';
 import { STATION_IMAGE_LAYERS_ABOVE, STATION_IMAGE_LAYERS_BELOW } from './station-products.js';
 
 export const DIRECT_STATION_BASE_URL = 'https://reg.bom.gov.au';
@@ -76,7 +78,8 @@ function prepareImage(image) {
 }
 
 /** Whether an image exists at `url`, by loading it. */
-export function probeDirectImage(url, { createImage = () => new Image(), timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+export function probeDirectImage(url, { createImage = () => new Image(), timeoutMs = PROBE_TIMEOUT_MS, signal } = {}) {
+  throwIfAborted(signal);
   return new Promise((resolve) => {
     let image;
     try {
@@ -92,8 +95,14 @@ export function probeDirectImage(url, { createImage = () => new Image(), timeout
       clearTimeout(timer);
       image.onload = null;
       image.onerror = null;
+      signal?.removeEventListener('abort', abort);
       resolve(found);
     };
+    const abort = () => {
+      finish(false);
+      image.removeAttribute('src');
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => finish(false), timeoutMs);
     image.onload = () => finish(image.naturalWidth > 0 && image.naturalHeight > 0);
     image.onerror = () => finish(false);
@@ -108,17 +117,31 @@ export function probeDirectImage(url, { createImage = () => new Image(), timeout
  */
 export function loadDirectStationImage(url, image, size, minSize = size, timeoutMs = 15_000) {
   let timer = null;
+  let cancel = null;
   const release = () => {
     clearTimeout(timer);
+    cancel = null;
     image.onload = null;
     image.onerror = null;
   };
   const ready = new Promise((resolve, reject) => {
+    cancel = () => {
+      release();
+      image.removeAttribute('src');
+      reject(new Error('Station image released'));
+    };
     timer = setTimeout(() => {
       release();
       reject(new Error(`Classic radar image did not load within ${Math.round(timeoutMs / 1000)} s`));
     }, timeoutMs);
-    image.onload = () => {
+    image.onload = async () => {
+      try {
+        if (image.decode) await image.decode();
+      } catch (error) {
+        release();
+        reject(error);
+        return;
+      }
       release();
       const width = image.naturalWidth;
       const height = image.naturalHeight;
@@ -134,7 +157,7 @@ export function loadDirectStationImage(url, image, size, minSize = size, timeout
     };
     prepareImage(image).src = url;
   });
-  return { ready, dispose: release };
+  return { ready, dispose: () => cancel?.() };
 }
 
 async function runLimited(tasks, limit) {
@@ -150,7 +173,7 @@ async function runLimited(tasks, limit) {
  * known to exist in the newest 45 minutes; an empty list means none is known.
  */
 export function createDirectFrameFinder({
-  probe = (url) => probeDirectImage(url),
+  probe = probeDirectImage,
   now = () => Date.now(),
 } = {}) {
   const products = new Map();
@@ -165,15 +188,18 @@ export function createDirectFrameFinder({
     return state;
   }
 
-  async function check(productId, state, timeMs) {
+  async function check(productId, state, timeMs, signal) {
+    throwIfAborted(signal);
     const slot = state.slots.get(timeMs) ?? { found: false, tries: 0, at: 0 };
     if (slot.found) return true;
     const wait = MISSING_RETRY_MS[slot.tries - 1];
     if (slot.tries > 0 && (wait === undefined || now() - slot.at < wait)) return false;
+    const found = await probe(getDirectFrameUrl(productId, getDirectFrameId(timeMs)), { signal });
+    throwIfAborted(signal);
     slot.tries += 1;
     slot.at = now();
+    slot.found = found;
     state.slots.set(timeMs, slot);
-    slot.found = await probe(getDirectFrameUrl(productId, getDirectFrameId(timeMs)));
     return slot.found;
   }
 
@@ -184,7 +210,7 @@ export function createDirectFrameFinder({
   // With no frame known, look back over the last few minutes for one. The
   // minutes this product (or most products) publishes on are tried first; the
   // remaining minutes are tried on the first search and occasionally after.
-  async function search(productId, state) {
+  async function search(productId, state, signal) {
     if (now() < state.searchAfter) return;
     const latest = Math.floor((now() - PUBLICATION_LAG_MS) / MINUTE_MS) * MINUTE_MS;
     const minutes = Array.from({ length: SEARCH_BACK_MINUTES + 1 }, (_, back) => latest - back * MINUTE_MS);
@@ -193,7 +219,9 @@ export function createDirectFrameFinder({
     const candidates = minutes.filter(isLikely);
     if (state.searchFailures % FULL_SEARCH_EVERY === 0) candidates.push(...minutes.filter((time) => !isLikely(time)));
     for (const time of candidates) {
-      if (await probe(getDirectFrameUrl(productId, getDirectFrameId(time)))) {
+      const found = await probe(getDirectFrameUrl(productId, getDirectFrameId(time)), { signal });
+      throwIfAborted(signal);
+      if (found) {
         state.slots.set(time, { found: true, tries: 1, at: now() });
         state.phase = phaseOf(time);
         state.searchFailures = 0;
@@ -205,11 +233,11 @@ export function createDirectFrameFinder({
     state.searchFailures += 1;
   }
 
-  async function update(productId, state) {
+  async function update(productId, state, signal) {
     const cutoff = now() - KEPT_MS - FRAME_STEP_MS - PUBLICATION_LAG_MS;
     for (const time of [...state.slots.keys()]) if (time < cutoff) state.slots.delete(time);
 
-    if (newestFound(state) === -Infinity) await search(productId, state);
+    if (newestFound(state) === -Infinity) await search(productId, state, signal);
     let newest = newestFound(state);
     if (newest === -Infinity) return [];
 
@@ -217,14 +245,14 @@ export function createDirectFrameFinder({
     const due = [];
     for (let time = newest + FRAME_STEP_MS; time + PUBLICATION_LAG_MS <= now(); time += FRAME_STEP_MS) due.unshift(time);
     for (const time of due.slice(0, 3)) {
-      if (await check(productId, state, time)) break;
+      if (await check(productId, state, time, signal)) break;
     }
     newest = newestFound(state);
 
     // Older frames in the same loop, each checked once.
     const older = [];
     for (let time = newest - FRAME_STEP_MS; time >= newest - WINDOW_MS; time -= FRAME_STEP_MS) {
-      if (!state.slots.get(time)?.found) older.push(() => check(productId, state, time));
+      if (!state.slots.get(time)?.found) older.push(() => check(productId, state, time, signal));
     }
     await runLimited(older, PROBE_CONCURRENCY);
 
@@ -242,13 +270,17 @@ export function createDirectFrameFinder({
   }
 
   return {
-    find(productId) {
+    find(productId, signal) {
+      throwIfAborted(signal);
       const state = getState(productId);
       // Cards showing the same product share one lookup.
-      if (!state.running) {
-        state.running = update(productId, state).finally(() => { state.running = null; });
+      if (!state.running || state.running.signal.aborted) {
+        const lookup = sharedStationRequest(controller => update(productId, state, controller.signal));
+        state.running = lookup;
+        const finish = () => { if (state.running === lookup) state.running = null; };
+        lookup.promise.then(finish, finish);
       }
-      return state.running;
+      return state.running.subscribe(signal);
     },
     // A remembered frame whose image no longer loads leaves the loop for good.
     forget(productId, timeMs) {
@@ -263,9 +295,9 @@ let sharedFinder = null;
  * Describe a product's classic radar frames in the shape the card uses for
  * station imagery. `status` is 'unavailable' when no frame could be found.
  */
-export async function getDirectStationManifest(product, { finder, now = () => Date.now() } = {}) {
+export async function getDirectStationManifest(product, { finder, signal, now = () => Date.now() } = {}) {
   sharedFinder ??= createDirectFrameFinder();
-  const times = await (finder ?? sharedFinder).find(product.id);
+  const times = await (finder ?? sharedFinder).find(product.id, signal);
   return {
     source: 'direct',
     status: times.length ? 'ok' : 'unavailable',

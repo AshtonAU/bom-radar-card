@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
 
-from .hub import StationHub
+    from .hub import StationHub
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
-    """Describe the hub's state. It holds no credentials or personal data."""
-    hub: StationHub = entry.runtime_data
+    """Describe the hub's state when the entry is loaded."""
+    hub: StationHub | None = getattr(entry, "runtime_data", None)
+    if hub is None:
+        return {"status": "not_loaded"}
     return hub.diagnostics()

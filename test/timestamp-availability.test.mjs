@@ -159,7 +159,23 @@ test('preserves the schedule when its padded replacement is unavailable', async 
   assert.equal(calls, 4);
 });
 
-test('does not delay a one-frame schedule that cannot be shifted', async () => {
+test('a single observation probes only the previous slot when the latest is missing', async () => {
+  const [previous, latest] = timestamps('2026-08-13T00:00:00Z', 2, 5);
+  for (const published of [latest, previous, null]) {
+    const calls = [];
+    const resolver = createTimestampAvailabilityResolver({
+      probe: async time => {
+        calls.push(time);
+        return time === published;
+      },
+    });
+    const result = await resolver.resolve({ ...request('radar', [latest], 5), singleObservation: true });
+    assert.deepEqual(result, [published ?? latest]);
+    assert.deepEqual(calls, published === latest ? [latest] : [latest, previous]);
+  }
+});
+
+test('does not probe a single forecast frame', async () => {
   const frames = ['2026-08-13T00:00:00Z'];
   let calls = 0;
   const resolver = createTimestampAvailabilityResolver({

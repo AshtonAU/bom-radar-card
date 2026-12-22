@@ -10,14 +10,14 @@ Native Australian Bureau of Meteorology radar and weather layers for Home Assist
 [![CI](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml/badge.svg)](https://github.com/AshtonAU/bom-radar-card/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Current release: v1.17.1**
+**Current release: v1.18.0**
 
 </div>
 
 BOM Radar Card is a modern replacement for older Home Assistant radar cards that depended on the discontinued `api.weather.bom.gov.au` stack. It uses BOM's current public WMTS and MapServer services, with an interactive Leaflet map, animation, forecast layers, optional lightning, and a visual editor.
 
 > [!NOTE]
-> **v1.17.0 adds Classic radar: BOM's single-radar picture, with its own terrain, range rings and place names, and no extra setup.** Choose **Map → Radar view → Classic radar** and pick a station and range. Existing cards keep their current behaviour. See the [changelog](CHANGELOG.md) for details.
+> **v1.18.0 adds a range switch to Classic radar and can show people and devices on the national map.** Classic radar also fits wall tablet panel views. Your existing settings keep working. See the [changelog](CHANGELOG.md) for details.
 
 ## At a glance
 
@@ -48,9 +48,27 @@ BOM Radar Card is a modern replacement for older Home Assistant radar cards that
 
 ## Installation
 
-### HACS
+### Home Assistant 2026.11 and later
 
-Use the **Open in HACS** button above, or add the repository manually:
+1. As an administrator, open **Settings → Marketplace → Add from link**.
+2. Enter `https://github.com/AshtonAU/bom-radar-card`, select **Dashboard** and choose **Add**. Connect GitHub if prompted.
+3. Open **BOM Radar Card**, choose **Install** and follow any restart prompt. Refresh your browser.
+
+Marketplace registers the card automatically when Home Assistant manages dashboard resources. If you manage resources in YAML, add the module to your existing `lovelace.resources` list in `configuration.yaml`, then reload dashboard resources.
+
+```yaml
+lovelace:
+  resource_mode: yaml
+  resources:
+    - url: /local/community/bom-radar-card/bom-radar-card.js
+      type: module
+```
+
+The **Open in HACS** badge opens the built-in Marketplace on these versions. [Home Assistant 2026.11 release notes](https://www.home-assistant.io/blog/2026/11/04/release-202611/#welcome-to-the-marketplace)
+
+### Home Assistant 2026.10 and earlier
+
+Use the **Open in HACS** badge above, or add the repository from the HACS panel:
 
 1. Open **HACS** in Home Assistant.
 2. Open the three-dot menu and choose **Custom repositories**.
@@ -58,16 +76,20 @@ Use the **Open in HACS** button above, or add the repository manually:
 4. Find **BOM Radar Card** and select **Download**.
 5. Refresh the Home Assistant page. Use a hard refresh if the old card version remains cached.
 
+If you manage dashboard resources in YAML, use the module entry shown above with the HACS URL `/hacsfiles/bom-radar-card/bom-radar-card.js`.
+
 ### Manual installation
 
 1. Download [bom-radar-card.js](https://github.com/AshtonAU/bom-radar-card/releases/latest/download/bom-radar-card.js) from the latest release.
 2. Copy it to `/config/www/bom-radar-card/bom-radar-card.js`.
-3. Open **Settings → Dashboards → Resources → Add resource**.
+3. In **Settings → Dashboards**, open the three-dot menu and choose **Resources → Add resource**.
 4. Add `/local/bom-radar-card/bom-radar-card.js` as a **JavaScript module**.
 5. Refresh the Home Assistant page.
 
+For YAML-managed resources, use the module entry shown above with the manual URL `/local/bom-radar-card/bom-radar-card.js` in place of steps 3 and 4.
+
 > [!IMPORTANT]
-> If you are replacing another BOM radar card, remove its HACS entry and dashboard resource first. Home Assistant can load similarly named Lovelace resources at the same time, which may leave the wrong custom element registered. Hard-refresh the browser after changing resources.
+> If you are replacing another BOM radar card, remove its Marketplace or HACS entry and dashboard resource first. Home Assistant can load similarly named Lovelace resources at the same time, which may leave the wrong custom element registered. Hard-refresh the browser after changing resources.
 
 ## Quick start
 
@@ -103,10 +125,8 @@ show_legend: true
 
 Most options are available in Home Assistant's visual editor. YAML-only options are marked below.
 
-The editor starts with the weather layer and opacity settings. Map, playback,
-controls and appearance, available layers, lightning, and home marker settings
-are grouped into collapsible sections with sentence-case labels. Opacity fields
-show percentages: `70%` in the editor is still `radar_opacity: 0.7` in YAML.
+The editor opens with the radar view, station and card height. National map cards also show the starting weather layer. Expand **Map** to adjust weather opacity.
+Opacity fields show percentages: `70%` in the editor is still `radar_opacity: 0.7` in YAML.
 `chrome_opacity` is also stored as a fraction; existing configuration values do
 not need conversion.
 
@@ -118,14 +138,15 @@ not need conversion.
 | `enabled_layers` | list | all layers | Limit the available layers. If `layer` is omitted or excluded, the first enabled layer becomes active. |
 | `center_latitude` | number | HA latitude | Map center latitude. |
 | `center_longitude` | number | HA longitude | Map center longitude. |
-| `radar_station` | string or number | none | BOM radar ID to use as the starting and recenter location on the national map. Choose a site under **Map → Radar view → National map**. Takes precedence over custom centre coordinates; the home marker stays independent. A retired or unknown ID opens at the custom centre or home location instead, and the editor explains why. |
+| `radar_station` | string or number | none | BOM radar ID to use as the starting and recenter location on the national map. Choose a site under **Radar view → National map**. Takes precedence over custom centre coordinates; the home marker stays independent. A retired or unknown ID opens at the custom centre or home location instead, and the editor explains why. |
 | `show_range_rings` | boolean | `false` | Distance rings around the selected `radar_station`, visible at zoom 6 and above on rain rate, reflectivity and estimated rain 1 hr. |
-| `station_product` | string | none | Show a BOM radar's own fixed rain product instead of the national mosaic, for example `IDR043` (Newcastle 128 km) or `IDR713` (Sydney 128 km). Choose it under **Map → Radar view → Classic radar**. Any of BOM's standard 64, 128, 256 or 512 km products that the radar offers. No extra setup needed; the optional [BOM Radar Station integration](companion/README.md) plays the full loop as soon as the card opens. Falls back to the labelled national mosaic when the imagery is unavailable. |
+| `station_product` | string | none | Show a BOM radar's own fixed rain product instead of the national mosaic, for example `IDR043` (Newcastle 128 km) or `IDR713` (Sydney 128 km). Choose it under **Radar view → Classic radar**. Any of BOM's standard 64, 128, 256 or 512 km products that the radar offers. The optional [BOM Radar Station integration](companion/README.md) can load earlier frames from BOM when the card opens. Falls back to the labelled national mosaic when the imagery is unavailable. |
+| `show_range_switch` | boolean | `true` | Show the range in the Classic radar playback bar when the station offers more than one range. The choice applies to this card until it reloads at its saved `station_product`. |
 | `zoom_level` | number | `7` | Display zoom from 3–8, or 3–10 with `allow_overzoom`. |
-| `map_height` | number | `300` | Map height in pixels. YAML values are capped at 4096 px. Classic radar cards fit their square picture to the card width when this is left out or set to `auto`. |
+| `map_height` | number or `auto` (Classic) | `300` national, `auto` Classic | Height in pixels, up to 4096 px in YAML. In Classic radar, omit the height or set `auto` to fit the square picture to the card width. Panel views also limit the height to leave room for the title and playback bar. |
 | `allow_overzoom` | boolean | `false` | Scale BOM's native z8 radar tiles up to display zoom 10. |
 | `basemap_provider` | string | `bom` | `bom`, `carto`, `stadia`, or `esri`. |
-| `basemap_style` | string | `auto` | Provider style, including automatic day/night switching where supported. |
+| `basemap_style` | string | `auto` for minimal YAML | Choose a style for the selected provider. If you set a provider and omit the style, its fixed style follows `dark_basemap`. Set `auto` explicitly for day/night switching. |
 | `carto_api_key` | string | none | CARTO browser key. Required for watermark-free CARTO raster tiles and never sent to another provider. |
 | `basemap_api_key` | string | none | Optional Stadia Maps or Esri browser key. Never sent to BOM or CARTO. |
 | `bom_reference_layers` | list | none | Add `state_borders`, `towns_and_cities`, `coastal_areas`, `forecast_districts`, `drainage_divisions`, `railways`, or `lakes`. |
@@ -137,9 +158,9 @@ not need conversion.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `frame_count` | number | `9` | Maximum animation frames, clamped to 1–9. Some daily products provide fewer. Classic radar cards default to `18` (about 90 minutes) and accept up to `24` (about two hours). |
+| `frame_count` | number | `9` national, `18` Classic | National layers accept 1–9 frames. Some daily products provide fewer. Classic radar cards default to `18` (about 90 minutes) and accept up to `24` (about two hours). |
 | `forecast_step_hours` | number | `3` | Hours between frames on 3-hourly forecast layers: `3`, `6`, `12` or `24`. With nine frames that plays the next day, 2 days, 4 days or 5 days of the forecast; the editor shows what your settings play. Set under **Playback → Forecast frames**. Wave and UV forecasts cover fewer days, so their longer spacings show fewer frames. Radar and daily layers always show every frame. |
-| `startup_playback` | string | `loop` | Playback on a fresh card load: `loop`, `once`, or `paused`. Set under **Playback → When the card opens**. `once` plays from the first frame to the final frame and pauses; `paused` starts on the latest radar observation (the first frame for forecast layers). Pressing Play starts continuous playback in either mode. |
+| `startup_playback` | string | Device setting | Choose `loop`, `once` or `paused` under **Playback → When the card opens**. **Follow device setting** leaves this option unset. The card then starts paused on devices that use reduced motion and loops on other devices. |
 | `frame_delay` | number | `500` | Delay between frames in milliseconds; minimum 100 ms. |
 | `restart_delay` | number | `1500` | Pause on the final frame in milliseconds; minimum 500 ms. |
 | `radar_opacity` | number | `0.7` | Weather overlay opacity from 0.1–1.0. |
@@ -148,6 +169,7 @@ not need conversion.
 | `auto_hide_controls` | boolean | `false` | After 10 seconds of inactivity, fade the toolbar, playback, time, layer label and credits, leaving the map and any enabled top colour strip. Tap or move the pointer to reveal them. Provider attribution requirements still apply. |
 | `accent_color` | string | Controls theme | Optional `#RGB` or `#RRGGBB` override for UI highlights. Omit to use HA's primary colour in `auto`, or the neutral accent in `light`/`dark`. |
 | `location_color` | string | HA accent | Optional `#RGB` or `#RRGGBB` color for the location marker. |
+| `entities` | list | `[]` | National map markers. Each item is an entity ID or an object with `entity`, an optional `name` and an optional hex `color` (`#RGB` or `#RRGGBB`). |
 | `show_marker` | boolean | `true` | Show the home marker. |
 | `marker_latitude` | number | HA latitude | Override the marker latitude without changing the map center. Falls back to the configured center, then Sydney, when HA has no location. |
 | `marker_longitude` | number | HA longitude | Override the marker longitude without changing the map center. Falls back to the configured center, then Sydney, when HA has no location. |
@@ -156,6 +178,7 @@ not need conversion.
 | `show_recenter` | boolean | `true` | Show the button that recenters on the selected radar, otherwise the marker location or the starting centre when `lock_map` is enabled. |
 | `show_layer_switcher` | boolean | `true` | Show the in-card layer switcher. |
 | `show_playback` | boolean | `true` | Show playback and timeline controls. |
+| `show_scrubber` | boolean | `false` | Add a small handle to the timeline that you can drag to move through the frames. Set under **Playback → Show timeline handle**. Tapping the timeline and the keyboard work either way. |
 | `show_legend` | boolean | `true` | Show the rain-rate/reflectivity legend when applicable. |
 | `show_weather_legend` | boolean | `false` | Show the same thin top colour strip on shaded weather layers. Independent of the radar legend toggle. |
 | `show_legend_button` | boolean | `true` | Show a colour-key button for layers with colour bands. Opens exact swatches and ranges, independently of strip visibility. |
@@ -163,6 +186,24 @@ not need conversion.
 | `show_attribution` | boolean | `true` | User-toggleable map and data attribution. Disabling it does not waive provider attribution requirements. |
 | `square_style` | boolean | `false` | Use square corners for the card and controls. |
 | `dark_basemap` | boolean | `true` | Legacy light/dark fallback used when a fixed style is not configured. |
+
+### People and device markers
+
+In **Map → Map entities**, choose people, devices, zones or other entities with
+latitude and longitude attributes. Tap a marker for its Home Assistant details.
+Markers move as Home Assistant updates their locations and disappear when their
+location is unavailable. The map keeps its current view. Classic radar uses a
+fixed BOM picture. Markers appear on the National map, including when it stands in for Classic radar. Locations stay in Home Assistant. The card uses initials when
+an entity picture is missing, fails to load or is hosted elsewhere.
+
+```yaml
+type: custom:bom-radar-card
+entities:
+  - person.alex
+  - entity: device_tracker.family_car
+    name: Family car
+    color: "#306b57"
+```
 
 ### Lightning
 
@@ -188,7 +229,7 @@ See the integration's [configuration guidance](https://github.com/mrk-its/homeas
 
 ### Compatibility
 
-Frame times use 24-hour time in the browser's time zone. They follow your Home Assistant profile where it says otherwise: **Time zone → Use server time zone** shows the server's zone (useful on a wall tablet whose own clock zone is wrong), and **Time format → 12 hours** shows am/pm.
+Frame times follow your Home Assistant language and clock format. The card uses your device’s time zone unless your profile selects the server time zone.
 
 Unknown YAML keys are ignored so migrated dashboards continue loading. Use `radar_opacity` for the BOM overlay; keys from other radar cards such as `overlay_transparency` and `show_scale` are not supported.
 
@@ -235,7 +276,7 @@ map_height: 560
 ```
 
 Classic radar is the single-radar picture from BOM's classic radar pages. Under
-**Map → Radar view**, choose **Classic radar**, search for a station and pick a
+**Radar view**, choose **Classic radar**, search for a station and pick a
 range. The card shows that radar's own BOM picture at its native square shape,
 with BOM's terrain, range rings and place names, and plays it by the frames'
 issued times. Zoom, pan and layer controls are hidden while it shows. Each card
@@ -245,12 +286,12 @@ It needs no extra setup. The loop starts with the newest 45 minutes and grows
 while the dashboard stays open: to 90 minutes by default, or two hours with
 `frame_count: 24`.
 
-For the full loop as soon as the card opens, add the optional
+To load earlier frames on opening, add the optional
 [BOM Radar Station integration](companion/README.md). The card uses it
-automatically once it is set up.
+automatically once it is set up. The first request downloads the history BOM currently has for that product.
 
-**Controls and appearance → Weather layer title** adds a title such as
-**Newcastle 128 km · classic radar**. It sits beside the picture where there is
+**Appearance → Show title** adds a title such as
+**Newcastle 128 km · Classic radar**. It sits beside the picture where there is
 room and above it otherwise, never over it.
 
 Product IDs are `IDR`, the two- or three-digit radar number, then the range:
@@ -261,9 +302,8 @@ also have 64 km. The editor offers only the ranges BOM defines for that radar
 and, with the integration installed, marks any BOM is not publishing right now.
 
 If classic imagery is missing or more than 15 minutes old, the card keeps the
-last frame while it prepares the national mosaic, then shows the mosaic centred
-on that radar with a label such as **Newcastle 128 km unavailable · national
-mosaic**. It returns to classic radar once a fresh frame loads. Your saved
+last picture while it loads the National map, then shows **Classic radar unavailable · showing National map**
+with the station and range. Classic radar returns when a fresh picture loads. Your saved
 station and range are kept through outages.
 
 The fallback is always BOM's observed national radar: reflectivity, or rain
@@ -285,10 +325,17 @@ startup_playback: once
 ```
 
 The animation runs from the first frame to the final frame, then pauses.
-Choose `paused` to start with a still image instead, or `loop` for the default
-continuous playback. Pressing Play starts continuous playback in any mode.
-While paused, data still refreshes every five minutes: radar shows the latest
-observation and forecast layers show their first available frame.
+Choose `paused` to start with a still image or `loop` for continuous playback.
+Choose **Follow device setting** to start paused on devices that use reduced motion.
+Play starts continuous playback in any mode. Pictures keep updating while paused.
+
+Tap the timeline to pause on a picture. With the timeline focused, use the arrow
+keys to step through available pictures. Home and End jump to the first and last
+available picture. Page Up and Page Down move several pictures at a time. Turn on
+**Playback → Show timeline handle** (`show_scrubber: true`) to add a small handle
+you can drag.
+Play becomes available as soon as the card has usable imagery. Scrolling the
+card out of view suspends playback until it returns. A paused card stays paused.
 
 Playback state survives temporary removal and reconnection of the same card,
 map-style changes, and unrelated settings edits. A fresh page load or a newly
@@ -466,7 +513,7 @@ toolbar, playback or credits, and returns when there is enough room. The active
 layer remains available through the layer picker.
 Card controls and open panels inherit the dashboard's theme colours by default
 (`ui_theme: auto`), including custom themes. To override dashboard colours, choose
-**Controls theme → Light or Dark** under **Controls and appearance**, or set:
+**Control theme → Light or Dark** under **Appearance**, or set:
 
 ```yaml
 ui_theme: dark
@@ -492,7 +539,7 @@ copyright and licence are included in the bundle; the card remains MIT.
 `chrome_opacity` changes the compact toolbar, playback and badge backgrounds;
 open layer and colour-key panels stay solid to keep text and swatches readable.
 
-Enable **Auto-hide controls** in the visual editor's **Controls and appearance**
+Enable **Hide idle controls** in the visual editor's **Appearance**
 section, or set `auto_hide_controls: true`, for a map-only idle view after
 10 seconds of inactivity. The toolbar, playback, time, weather-layer label and
 map credits fade away; the map and any enabled thin top colour strip remain. The first tap
@@ -624,9 +671,11 @@ basemap_api_key: YOUR_BROWSER_KEY
 
 ## Layout and sizing
 
-`map_height` is the complete rendered card height. Playback, layer, recenter, legend, marker, and label controls overlay the map and do not add another layout block.
+National cards use a fixed pixel height (300 by default). A numeric `map_height` also gives Classic radar a fixed height. Sections dashboards reserve a matching number of rows, rounded to the dashboard grid. Change `map_height` to resize a fixed-height card.
 
-Home Assistant uses `getCardSize()` for masonry dashboards and `getGridOptions()` for sections dashboards. Both derive from `map_height`. Because the map itself is fixed-height, sections dashboards receive matching minimum, preferred, and maximum row counts; change `map_height` instead of vertically resizing the card in the sections editor. Home Assistant still rounds to its discrete row grid, so a small amount of unused grid space can remain.
+Classic radar with `map_height: auto` (or no height set) fits its square picture to the available width and makes room for enabled playback controls and a title band when needed. In a panel view it is centred and limited to the remaining screen height, so the playback bar stays on screen. It requests automatic rows in Sections dashboards and supplies a height estimate for masonry dashboards.
+
+If a Sections dashboard has a height saved for the card (set by dragging it, or under **Layout** in the card editor), the picture shrinks to fit that height and the playback bar stays inside the card. Turn on **Fit height to content** under **Layout** to fill the card width again.
 
 When a Lovelace view is hidden, detached, resized, or reconnected, the card guards Leaflet's cached dimensions and remeasures the visible container. This includes dashboard tabs, panel views, stacks, responsive columns, and card-mod width constraints.
 
@@ -684,7 +733,7 @@ The card requests weather tiles from BOM's own mapping service rather than a thi
 - Confirm the resource is loaded as a **JavaScript module**.
 - Hard-refresh the browser or clear the Home Assistant frontend cache.
 - Remove old BOM radar resources that may register a conflicting custom element.
-- Open the browser console and confirm it reports `BOM-RADAR-CARD v1.14.0`.
+- Look for `BOM-RADAR-CARD` in the browser console. Compare the installed version printed there with the [latest release](https://github.com/AshtonAU/bom-radar-card/releases/latest).
 
 ### The map changes width or framing after switching tabs
 
@@ -694,18 +743,17 @@ Upgrade to v1.11.0 or later and hard-refresh the browser. This release retains t
 
 The BOM weather layer and third-party basemap are separate services. A CARTO `API KEY REQUIRED` watermark means its free `carto_api_key` is missing or invalid; add a valid key and hard-refresh to discard cached tiles. For Stadia Maps or Esri, add the selected provider's `basemap_api_key` or configure supported domain authentication. If browser developer tools show a `401` or `403` tile response, check that the exact Home Assistant hostname is allowed. BOM remains the no-key alternative.
 
-### The card says "Not updated" or "BOM imagery unavailable"
+<a id="the-card-says-not-updated-or-bom-imagery-unavailable"></a>
 
-**Not updated · 20 min old** means the latest refresh could not load new
-imagery, usually because the network or BOM's service was unavailable. The card
-keeps showing the last complete frames with their real observation times, and
-the age shows how old the newest of them is. **BOM imagery unavailable ·
-retrying** appears when no complete imagery has loaded for the current view.
-Both clear automatically after the next successful five-minute refresh.
+### The card says “No new picture from BOM” or “Weather map unavailable”
+
+**No new picture from BOM · 20 min old** means the last refresh could not load a newer picture. The card keeps the last complete pictures and shows the age of the newest one. BOM's pictures sometimes arrive late, so this usually clears by itself. The card tries again every five minutes. Forecast layers say **No new forecast from BOM** and how long ago the forecast loaded.
+
+**Weather map unavailable · retrying** means no complete weather map has loaded for this view yet. The message clears when the next picture loads.
 
 ### The timeline shows fewer frames than requested
 
-`frame_count` is capped at nine. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter. Wave and UV forecasts spaced 12 or 24 hours apart also show fewer frames, because BOM forecasts them only three to four days ahead.
+National layers accept 1–9 frames. Classic radar accepts 1–24 (default 18), subject to available history. Some daily layers intentionally expose fewer frames because their useful published or generated horizon is shorter. Wave and UV forecasts spaced 12 or 24 hours apart also show fewer frames, because BOM forecasts them only three to four days ahead.
 
 BOM's national radar layers hold 45 minutes of observations (nine five-minute frames), so the national radar loop cannot be made longer. Classic radar plays up to two hours.
 

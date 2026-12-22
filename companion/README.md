@@ -1,14 +1,8 @@
 # BOM Radar Station integration
 
-An optional Home Assistant integration that gives [BOM Radar Card](../README.md)'s
-**Classic radar** view its full loop as soon as the card opens: up to two hours
-of a radar's own BOM picture, at 512, 256, 128 and, for most radars, 64 km.
+This optional integration fetches earlier frames for [BOM Radar Card](../README.md)'s **Classic radar** view. Each card chooses its own station and range. A Classic card plays up to 18 frames by default (about 90 minutes), or up to 24 with `frame_count: 24` (about two hours).
 
-Classic radar works without it. On its own, the card's loop starts at 45
-minutes and grows while the dashboard stays open. With the integration, set up
-once per Home Assistant server, every dashboard and device gets the full loop
-straight away, and the card switches to it automatically. The national map does
-not use it.
+On the first request, the integration downloads the frames BOM currently publishes for that product. Other cards can then use the same cache. Without the integration, Classic starts with up to nine frames and accumulates history while the dashboard stays open.
 
 ## How it works
 
@@ -30,14 +24,16 @@ Assistant's own authenticated API, so they work wherever your dashboard does.
   passed. A product BOM lists with no current frame is an outage: it is
   checked after 1, 2, 4, 8 and then every 10 minutes, and returns to the
   five-minute cadence as soon as a fresh frame arrives. Dashboards asking for
-  the manifest never trigger extra FTP sessions.
-- **Bounded memory.** At most 24 frames, two hours (a few KB each), and four
+  the manifest share the scheduled fetches. Each session has a two-minute deadline.
+- **Bounded memory.** At most 24 frames (about two hours) and four
   overlays per active product. Nothing is written to `/config/www`, and
   nothing is served without Home Assistant authentication.
 
 ## Install
 
-Setup takes about five minutes and is done once per Home Assistant server.
+Install the dashboard card through Marketplace on Home Assistant 2026.11 and later, or HACS on earlier versions. [Card installation guide](../README.md#installation)
+
+Install the optional BOM Radar Station integration once per Home Assistant server.
 You need to be an administrator. Home Assistant also needs to be able to reach
 `ftp.bom.gov.au` (outbound FTP); most home networks allow this.
 
@@ -77,9 +73,7 @@ Download and unzip `bom_radar_station.zip` on your computer, then copy the
 
 ### 2. Restart Home Assistant
 
-Go to **Settings**, open the three-dot menu at the top right and choose
-**Restart Home Assistant**. Home Assistant only loads new integrations when it
-starts.
+Go to **Settings → System**, select the power button at the top right and choose **Restart Home Assistant**.
 
 ### 3. Add the integration
 
@@ -88,13 +82,11 @@ Go to **Settings → Devices & services → Add integration**, search for
 
 [![Add the BOM Radar Station integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=bom_radar_station)
 
-Setup checks that Home Assistant can reach BOM. If it says it cannot connect,
-your network is blocking outbound FTP to `ftp.bom.gov.au` (port 21 plus passive
-data ports).
+Setup checks that Home Assistant can reach BOM. BOM may be offline or refusing connections. If the error persists, check that your Home Assistant host permits outbound FTP to `ftp.bom.gov.au` (port 21 plus passive data ports).
 
 ### 4. Choose a station on your card
 
-Refresh the dashboard page, then edit the card. Under **Map → Radar view**,
+Refresh the dashboard page, then edit the card. Under **Radar view**,
 choose **Classic radar**, search for a station and pick a range. Cards already
 showing classic radar switch to the integration by themselves. In YAML, set for
 example:
@@ -104,15 +96,14 @@ type: custom:bom-radar-card
 station_product: IDR043 # Newcastle 128 km
 ```
 
-The card editor then reads **Loaded through the BOM Radar Station
-integration** under the station, and the loop grows to 90 minutes.
+To verify the integration is serving the selected product, open its diagnostics while the card is visible. Look for the product ID and its cached frames.
 
 ### Updating and removing
 
 To update, repeat step 1 with the newer release and restart. To remove it,
 delete the integration under **Settings → Devices & services**, delete the
 `custom_components/bom_radar_station` folder and restart. Classic radar cards
-then go back to loading 45 minutes of frames from BOM's classic radar pages.
+then load up to nine frames from BOM's classic radar pages and build up history while the dashboard stays open.
 
 ### Upgrading from 0.1
 
@@ -142,8 +133,7 @@ Regenerate the catalogue with `scripts/station_catalogue.py`.
 **Settings → Devices & services → BOM Radar Station → ⋮ → Download
 diagnostics** saves what the integration is fetching: each product in use, how
 many frames it holds and how old they are, its last error, and whether
-connections to BOM are being held back after a failure. It contains no
-credentials or personal data; attach it to a bug report.
+connections to BOM are being held back after a failure. Review the station IDs, recent activity, error text and Home Assistant system details before sharing the file in a bug report.
 
 ## Endpoints
 
@@ -152,7 +142,7 @@ product ID such as `IDR043`.
 
 | Path | Content |
 | --- | --- |
-| `/api/bom_radar_station/catalogue` | JSON: which catalogue products BOM is publishing now, with each one's newest frame time (checked at most every 10 minutes) |
+| `/api/bom_radar_station/catalogue` | JSON: which catalogue products BOM is publishing now, with each one's newest frame time (cached for 10 minutes after success or 2 minutes after a failed check, subject to connection backoff) |
 | `/api/bom_radar_station/<product>/manifest` | JSON: status (`loading`, `ok`, `stale`, `unavailable`), issued UTC frame times, available overlays and a version that changes when their content does, BOM's title, centre and projection. The first request starts fetching the product and waits up to 20 seconds for it |
 | `/api/bom_radar_station/<product>/frames/<YYYYMMDDHHMM>.png` | One cached frame, immutable |
 | `/api/bom_radar_station/<product>/layers/<background\|topography\|range\|locations>.png` | Cached static overlay |
@@ -161,9 +151,7 @@ Unknown products answer 404 with `{"code": "unknown_product"}`. When 8 products
 are already in use the manifest answers 503 with `{"code": "busy"}`.
 
 The manifest reports `stale` when the newest frame is more than 15 minutes old,
-and `unavailable` when BOM lists no frames for the product or no intact
-overlays have been received. The card then shows the national mosaic,
-labelled, until a fresh frame decodes. Every frame must be 512 × 512; overlays
+and `unavailable` when it has no cached frames or intact overlays after a fetch. An empty listing preserves earlier frames, which become stale as they age. When Classic imagery is unavailable or stale, the card falls back to the labelled national mosaic until a fresh frame decodes. Every frame must be 512 × 512; overlays
 may be up to 12 pixels short (BOM's `IDR481` locations overlay is 510 × 511),
 and are drawn unscaled from the top-left as BOM does. A coordinates file whose
 title names another radar or range is rejected.

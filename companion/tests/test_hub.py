@@ -9,6 +9,8 @@ import asyncio
 import ftplib
 import gc
 import unittest
+import weakref
+from unittest.mock import patch
 from datetime import UTC, datetime, timedelta
 
 from loader import hub as hub_module  # noqa: E402
@@ -32,7 +34,7 @@ class FakeBom:
         self.newest = "202611210534"
         self.publishing = {"IDR043": "202611210534"}
 
-    def fetch(self, requests: list) -> dict:
+    def fetch(self, requests: list, connect) -> dict:
         self.sessions.append([request.product.product_id for request in requests])
         if self.fail:
             raise self.fail
@@ -52,7 +54,7 @@ class FakeBom:
             )
         return results
 
-    def check(self, now: datetime) -> dict:
+    def check(self, now: datetime, connect) -> dict:
         self.checks += 1
         if self.fail:
             raise self.fail
@@ -152,14 +154,13 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.bom.fail = EOFError("connection closed")
         self.now += timedelta(minutes=7)
         await hub.tick()
-        # Retries back off 1 then 2 minutes; polls due within the 20 s
-        # grouping window are started together.
-        window = hub_module.GROUP_WINDOW
-        self.now += timedelta(minutes=1) - window - timedelta(seconds=1)
+        await hub.manifest("IDR043")  # keep the product active through the retries
+        # Even grouped polls wait until the full retry deadline.
+        self.now += timedelta(minutes=1) - timedelta(seconds=1)
         self.assertIsNone(hub.tick(), "first retry after one minute")
         self.now += timedelta(seconds=1)
         await hub.tick()
-        self.now += timedelta(minutes=2) - window - timedelta(seconds=1)
+        self.now += timedelta(minutes=2) - timedelta(seconds=1)
         self.assertIsNone(hub.tick(), "second retry after two minutes")
         self.now += timedelta(seconds=1)
         await hub.tick()
@@ -194,7 +195,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         hub = self.make_hub()
         self.bom.newest = None
 
-        def empty(requests: list) -> dict:
+        def empty(requests: list, connect) -> dict:
             self.bom.sessions.append([request.product.product_id for request in requests])
             return {request.product.product_id: station.FetchResult(available=[]) for request in requests}
 
@@ -285,7 +286,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await hub.tick()  # the failure is recorded, not raised out of the refresh task
         self.assertEqual(len(self.bom.sessions), 2)
         self.assertIsNone(hub.tick(), "a second tick at the same instant does not reconnect")
-        self.assertGreaterEqual(hub._next_wakeup(), 40, "the scheduler sleeps through the backoff")
+        self.assertEqual(hub._next_wakeup(), 60, "the scheduler sleeps through the backoff")
         refused = "error_perm: 530 Login incorrect."
         self.assertEqual((await hub.manifest("IDR043"))["error"], refused)
 
@@ -298,11 +299,10 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.bom.sessions), 2)
 
         # Retries share one session and back off further while BOM refuses.
-        window = hub_module.GROUP_WINDOW
-        self.now += timedelta(minutes=1) - window
+        self.now += timedelta(minutes=1)
         await hub.tick()
         self.assertEqual(sorted(self.bom.sessions[-1]), ["IDR043", "IDR713"])
-        self.now += timedelta(minutes=2) - window - timedelta(seconds=1)
+        self.now += timedelta(minutes=2) - timedelta(seconds=1)
         self.assertIsNone(hub.tick(), "the second backoff is two minutes")
         self.now += timedelta(seconds=1)
         self.bom.fail = None
@@ -316,6 +316,61 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bom.checks, 1)
         await hub.stop()
 
+    async def test_older_success_cannot_clear_a_newer_connection_failure(self) -> None:
+        # Either kind of session may finish after the other kind fails.
+        for slow_catalogue in (False, True):
+            with self.subTest(slow_catalogue=slow_catalogue):
+                hub = self.make_hub()
+                started = asyncio.Event()
+                release = asyncio.Event()
+
+                calls = 0
+
+                async def run(func, *args):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        started.set()
+                        await release.wait()
+                        return func(*args)
+                    raise EOFError("newer failure")
+
+                hub._run_blocking = run
+                earlier = asyncio.create_task(hub.catalogue() if slow_catalogue else hub.manifest("IDR043"))
+                await asyncio.wait_for(started.wait(), 1)
+                if slow_catalogue:
+                    await hub.manifest("IDR043")
+                else:
+                    await hub.catalogue()
+                release.set()
+                await earlier
+                self.assertEqual(hub.diagnostics()["connection"], {
+                    "waiting_seconds": 60, "backoff_seconds": 60, "last_failure": "EOFError: newer failure",
+                })
+                await hub.stop()
+
+    async def test_evicted_cache_is_collectible_during_backoff(self) -> None:
+        hub = self.make_hub()
+        await hub.manifest("IDR043")
+        cache = weakref.ref(hub._active["IDR043"].cache)
+
+        def fail(*args):
+            raise EOFError("x" * 400)
+
+        hub._fetch = fail
+        self.now += timedelta(minutes=7)
+        await hub.tick()
+        self.now += hub_module.IDLE_AFTER
+        hub.tick()
+        gc.collect()
+        self.assertIsNone(cache())
+        self.assertLessEqual(len(hub.diagnostics()["connection"]["last_failure"]), 256)
+        await hub.stop()
+        self.assertEqual(hub.diagnostics()["connection"], {
+            "waiting_seconds": None, "backoff_seconds": None, "last_failure": None,
+        })
+        self.assertEqual(hub.diagnostics()["availability"], {"checked": None, "error": None, "publishing": 0})
+
     async def test_a_session_queued_behind_a_refused_login_does_not_connect(self) -> None:
         hub = self.make_hub()
         self.bom.gate = asyncio.Event()
@@ -328,6 +383,37 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.bom.sessions), hub_module.MAX_FTP_SESSIONS, "the queued session never connected")
         self.assertEqual({manifest["error"] for manifest in manifests}, {"error_perm: 530 Too many users"})
         await hub.stop()
+
+    async def test_executor_queue_rechecks_backoff_before_opening_ftp(self) -> None:
+        for queued_product in (True, False):
+            with self.subTest(queued_product=queued_product):
+                hub = self.make_hub()
+                queued = asyncio.Event()
+                release = asyncio.Event()
+
+                async def run(func, *args):
+                    if not queued.is_set():
+                        queued.set()
+                        await release.wait()
+                        return await asyncio.to_thread(func, *args)
+                    raise EOFError("newer failure")
+
+                def fetch(argument, connect):
+                    with connect("test", timeout=1):
+                        return {}
+
+                hub._run_blocking = run
+                hub._fetch = hub._check_publishing = fetch
+                with patch.object(ftplib.FTP, "connect") as open_connection:
+                    task = asyncio.create_task(hub.manifest("IDR043") if queued_product else hub.catalogue())
+                    await asyncio.wait_for(queued.wait(), 1)
+                    await (hub.catalogue() if queued_product else hub.manifest("IDR043"))
+                    release.set()
+                    deferred = await task
+                    open_connection.assert_not_called()
+                self.assertEqual(deferred["error"], "EOFError: newer failure")
+                self.assertEqual(hub.diagnostics()["connection"]["waiting_seconds"], 60)
+                await hub.stop()
 
     async def test_an_availability_check_queued_behind_a_refused_login_does_not_connect(self) -> None:
         hub = self.make_hub()
@@ -392,7 +478,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     async def test_overlays_that_keep_failing_are_reported_once_until_they_recover(self) -> None:
         results = []
 
-        def fetch(requests: list) -> dict:
+        def fetch(requests: list, connect) -> dict:
             self.bom.sessions.append([request.product.product_id for request in requests])
             include_static = requests[0].include_static
             good = include_static and not results
@@ -460,7 +546,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await hub.manifest("IDR713")
         timeout = TimeoutError("timed out")
 
-        def fetch(requests: list) -> dict:
+        def fetch(requests: list, connect) -> dict:
             self.bom.sessions.append([request.product.product_id for request in requests])
             return {
                 "IDR043": station.FetchResult(available=["202611210534", "202611210540"],
@@ -474,7 +560,7 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hub.frame("IDR043", "202611210540"), b"new frame", "the fetched frame is kept")
         self.assertEqual((await hub.manifest("IDR713"))["error"], "TimeoutError: timed out")
         # The failure still holds back every other connection to BOM.
-        self.assertFalse(hub._may_connect(self.now))
+        self.assertFalse(hub._may_connect())
         self.assertEqual((await hub.catalogue())["error"], "TimeoutError: timed out")
         self.assertEqual(self.bom.checks, 0)
         await hub.stop()
